@@ -279,8 +279,10 @@ pub(crate) fn init(cs: CriticalSection) {
     DRIVER.init(cs)
 }
 
-/// Entry point for the interrupt handlers generated in `build.rs`.
-#[cfg(feature = "rt")]
-pub(crate) fn on_interrupt() {
+/// Handle the selected timer's update and capture/compare interrupts.
+///
+/// With `rt`, the handlers generated in `build.rs` call this. Without `rt`,
+/// call it from your own handler for the timer's interrupt vectors.
+pub fn on_interrupt() {
     DRIVER.on_interrupt()
 }
