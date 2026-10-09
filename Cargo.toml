@@ -13,10 +13,10 @@ readme = "README.md"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-# Generated from ch32-rs/ch32-data c74eaf748217e0c7f9a3c82f1f0f6a432c6bb895.
+# Generated from ch32-rs/ch32-data 26fca366e6c42c136539f2312f2489b99758a351.
 ch32-metapac = { features = [
     "rt",
-], git = "https://github.com/ch32-rs/ch32-metapac", rev = "b97cb92fc6ef5a66121ca5c2ddc4c452132e97a0" }
+], git = "https://github.com/ch32-rs/ch32-metapac", rev = "614eb2b737089e9bb95b5da360f115a18ff3c562" }
 
 # `unsafe-trust-wch-atomics`: qingke 0.8.2 refuses to build whenever the target
 # claims byte atomics unless this is set, and every A-extension target does.
@@ -64,7 +64,7 @@ pioc-programs = { version = "0.1.0", optional = true }
 # Same source as the `[dependencies]` entry.
 ch32-metapac = { features = [
     "metadata",
-], git = "https://github.com/ch32-rs/ch32-metapac", rev = "b97cb92fc6ef5a66121ca5c2ddc4c452132e97a0" }
+], git = "https://github.com/ch32-rs/ch32-metapac", rev = "614eb2b737089e9bb95b5da360f115a18ff3c562" }
 
 proc-macro2 = "1.0"
 quote = "1.0"
