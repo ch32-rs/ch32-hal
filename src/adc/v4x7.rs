@@ -145,6 +145,16 @@ pub struct Adc<'d, T: Instance> {
     config: Config,
     clock_source: u32,
     clock_divisor: u32,
+    /// The HCLK the settling delay was worked out for, and its `delay` count.
+    settle: (u32, u32),
+}
+
+/// `delay` count for two ADC clock cycles and at least 20 us at `hclk`. The product needs 64 bits,
+/// so the result is kept for as long as HCLK stays the same, not worked out before every conversion.
+fn settle_count(hclk: u32, source: u32, divisor: u32) -> u32 {
+    let two_adc_cycles = crate::internal::div::div_ceil(2 * u64::from(hclk) * u64::from(divisor), u64::from(source));
+    let cycles = two_adc_cycles.max(u64::from(hclk.div_ceil(50_000))).max(1);
+    (cycles * 4).min(u64::from(u32::MAX)) as u32
 }
 
 impl<'d, T: Instance> Adc<'d, T> {
@@ -157,22 +167,25 @@ impl<'d, T: Instance> Adc<'d, T> {
         if u64::from(source) > MAX_ADC_CLOCK * u64::from(divisor) {
             return Err(Error::ClockTooFast);
         }
+        let hclk = crate::rcc::clocks().hclk.0;
         T::enable_and_reset();
         let mut adc = Self {
             _inner: inner,
             config,
             clock_source: source,
             clock_divisor: divisor,
+            settle: (hclk, settle_count(hclk, source, divisor)),
         };
         adc.calibrate()?;
         Ok(adc)
     }
 
-    fn stabilize(&self) {
-        let hclk = u64::from(crate::rcc::clocks().hclk.0);
-        let two_adc_cycles = (2 * hclk * u64::from(self.clock_divisor)).div_ceil(u64::from(self.clock_source));
-        let cycles = two_adc_cycles.max(hclk.div_ceil(50_000)).max(1);
-        qingke::riscv::asm::delay((cycles * 4).min(u64::from(u32::MAX)) as u32);
+    fn stabilize(&mut self) {
+        let hclk = crate::rcc::clocks().hclk.0;
+        if hclk != self.settle.0 {
+            self.settle = (hclk, settle_count(hclk, self.clock_source, self.clock_divisor));
+        }
+        qingke::riscv::asm::delay(self.settle.1);
     }
 
     pub fn calibrate(&mut self) -> Result<(), Error> {
