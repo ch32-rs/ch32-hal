@@ -88,6 +88,10 @@ pub(crate) struct EpDirState {
     /// A halt was cleared while a completed transaction still waited for the interrupt: that
     /// interrupt sets DATA0 instead of advancing the toggle (USB 2.0, 9.4.5).
     pub(crate) tog_reset: AtomicBool,
+    /// Set by every `endpoint_set_enabled`, cleared when a transfer arms: a transfer armed before
+    /// ends with `Disabled`, even when the endpoint is enabled again at once (same
+    /// SET_CONFIGURATION or SET_INTERFACE).
+    pub(crate) invalidated: AtomicBool,
 }
 
 impl EpDirState {
@@ -99,6 +103,7 @@ impl EpDirState {
         stalled: AtomicBool::new(false),
         armed: AtomicBool::new(false),
         tog_reset: AtomicBool::new(false),
+        invalidated: AtomicBool::new(false),
     };
 
     fn reset(&self) {
@@ -944,6 +949,7 @@ where
         critical_section::with(|_| match ep_addr.direction() {
             Direction::In => {
                 IN_STATE[ep].reset();
+                IN_STATE[ep].invalidated.store(true, Ordering::Relaxed);
                 regs::ep_tx_ctrl_write(regs, ep, false, EpTxResponse::NAK);
                 regs::ep_set_enabled(regs, ep, Direction::In, enabled);
                 if ep_is_bidir(ep) {
@@ -959,6 +965,7 @@ where
             }
             Direction::Out => {
                 OUT_STATE[ep].reset();
+                OUT_STATE[ep].invalidated.store(true, Ordering::Relaxed);
                 endpoint::set_out_logically_enabled(ep, enabled);
                 regs::ep_rx_ctrl_write(regs, ep, false, EpRxResponse::NAK);
                 let rx_hw_en = if !enabled && ep_is_bidir(ep) && regs::ep_is_enabled(regs, ep, Direction::In) {
