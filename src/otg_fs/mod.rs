@@ -42,8 +42,8 @@
 //! - [x] Bulk In (same)
 //!
 //! Other Features:
-//! - [ ] Set endpoint stall
-//! - [ ] Get endpoint stall status
+//! - [x] Set endpoint stall (bulk, on the CH32V203 USBFS)
+//! - [x] Get endpoint stall status (same)
 //! - [ ] Remote wakeup
 //!
 
@@ -81,6 +81,13 @@ pub(crate) struct EpDirState {
     pub(crate) waker: AtomicWaker,
     pub(crate) ready: AtomicBool,
     pub(crate) len: AtomicU16,
+    /// The host or the application halted the endpoint: it answers STALL.
+    pub(crate) stalled: AtomicBool,
+    /// A `read` or `write` waits on the endpoint: clearing a halt answers ACK again.
+    pub(crate) armed: AtomicBool,
+    /// A halt was cleared while a completed transaction still waited for the interrupt: that
+    /// interrupt sets DATA0 instead of advancing the toggle (USB 2.0, 9.4.5).
+    pub(crate) tog_reset: AtomicBool,
 }
 
 impl EpDirState {
@@ -89,11 +96,136 @@ impl EpDirState {
         waker: AtomicWaker::new(),
         ready: AtomicBool::new(false),
         len: AtomicU16::new(0),
+        stalled: AtomicBool::new(false),
+        armed: AtomicBool::new(false),
+        tog_reset: AtomicBool::new(false),
     };
 
     fn reset(&self) {
         self.ready.store(false, Ordering::Relaxed);
         self.len.store(0, Ordering::Relaxed);
+        self.stalled.store(false, Ordering::Relaxed);
+        self.armed.store(false, Ordering::Relaxed);
+        self.tog_reset.store(false, Ordering::Relaxed);
+    }
+}
+
+/// After a transaction on endpoint `ep` (1..) completes: the transfer is no longer armed, the
+/// endpoint answers STALL if halted and NAK otherwise, and the toggle advances, or restarts at
+/// DATA0 if a halt was cleared while this interrupt was pending. Interrupt context.
+fn in_done(regs: regs::Regs, ep: usize) {
+    let st = &IN_STATE[ep];
+    st.armed.store(false, Ordering::Relaxed);
+    let res = if st.stalled.load(Ordering::Relaxed) {
+        EpTxResponse::STALL
+    } else {
+        EpTxResponse::NAK
+    };
+    if st.tog_reset.load(Ordering::Relaxed) {
+        st.tog_reset.store(false, Ordering::Relaxed);
+        regs::ep_tx_ctrl_write(regs, ep, false, res);
+    } else {
+        regs::ep_tx_ctrl_flip_tog(regs, ep, res);
+    }
+}
+
+/// Same as [`in_done`], for an OUT packet whose toggle matched (`TOG_OK`).
+fn out_done(regs: regs::Regs, ep: usize) {
+    let st = &OUT_STATE[ep];
+    st.armed.store(false, Ordering::Relaxed);
+    let res = if st.stalled.load(Ordering::Relaxed) {
+        EpRxResponse::STALL
+    } else {
+        EpRxResponse::NAK
+    };
+    if st.tog_reset.load(Ordering::Relaxed) {
+        st.tog_reset.store(false, Ordering::Relaxed);
+        regs::ep_rx_ctrl_write(regs, ep, false, res);
+    } else {
+        regs::ep_rx_ctrl_flip_tog(regs, ep, res);
+    }
+}
+
+/// Whether a completed transaction of endpoint `ep` in direction `dir` waits for the interrupt.
+/// `INT_BUSY` holds the block on NAK until `UIF_TRANSFER` is cleared, so there is at most one.
+/// An OUT packet counts only if its toggle matched: the interrupt drops the others.
+fn transaction_pending(regs: regs::Regs, ep: usize, dir: Direction) -> bool {
+    if !regs::int_fg(regs).transfer {
+        return false;
+    }
+    let st = regs::int_st(regs);
+    usize::from(st.ep) == ep
+        && match dir {
+            Direction::In => matches!(st.token, UsbToken::IN),
+            Direction::Out => matches!(st.token, UsbToken::OUT) && st.tog_ok,
+        }
+}
+
+/// Halt (`stalled`) or clear the halt of a bulk or interrupt endpoint. Clearing restarts the
+/// toggle at DATA0, halted or not (USB 2.0, 9.4.5), and answers ACK again if a transfer waits.
+/// A halt does not touch the transfer itself: an IN packet armed before keeps its length and data
+/// and goes out once the halt is cleared. An OUT direction that is not enabled is left alone: on a
+/// number shared with an enabled IN, `RX_EN` stays set for the IN buffer offset and OUT must keep
+/// answering NAK.
+///
+/// A transaction that completed before the clear is accounted for by `transaction_pending`; one
+/// still on the wire when the clear runs is not, which needs the host to move data on the
+/// endpoint while it clears that endpoint's halt.
+pub(crate) fn set_endpoint_stalled<T: Instance>(ep_addr: EndpointAddress, stalled: bool) {
+    let ep = ep_addr.index();
+    if ep == 0 || ep >= MAX_NR_EP {
+        return;
+    }
+    let regs = T::regs();
+    let dir = ep_addr.direction();
+    let st = match dir {
+        Direction::In => &IN_STATE[ep],
+        Direction::Out => &OUT_STATE[ep],
+    };
+    critical_section::with(|_| {
+        if dir == Direction::Out && !endpoint::is_out_logically_enabled(ep) {
+            return;
+        }
+        st.stalled.store(stalled, Ordering::Relaxed);
+        if stalled {
+            match dir {
+                Direction::In => regs::ep_tx_ctrl_set_res(regs, ep, EpTxResponse::STALL),
+                Direction::Out => regs::ep_rx_ctrl_set_res(regs, ep, EpRxResponse::STALL),
+            }
+            return;
+        }
+        // Stop new transactions first, then look for one that completed before this request.
+        match dir {
+            Direction::In => regs::ep_tx_ctrl_set_res(regs, ep, EpTxResponse::NAK),
+            Direction::Out => regs::ep_rx_ctrl_set_res(regs, ep, EpRxResponse::NAK),
+        }
+        if transaction_pending(regs, ep, dir) {
+            // Its interrupt sets DATA0 and the response once it has accounted for it.
+            st.tog_reset.store(true, Ordering::Relaxed);
+            return;
+        }
+        let armed = st.armed.load(Ordering::Relaxed);
+        match dir {
+            Direction::In => {
+                let res = if armed { EpTxResponse::ACK } else { EpTxResponse::NAK };
+                regs::ep_tx_ctrl_write(regs, ep, false, res);
+            }
+            Direction::Out => {
+                let res = if armed { EpRxResponse::ACK } else { EpRxResponse::NAK };
+                regs::ep_rx_ctrl_write(regs, ep, false, res);
+            }
+        }
+    });
+}
+
+pub(crate) fn is_endpoint_stalled(ep_addr: EndpointAddress) -> bool {
+    let ep = ep_addr.index();
+    if ep == 0 || ep >= MAX_NR_EP {
+        return false;
+    }
+    match ep_addr.direction() {
+        Direction::In => IN_STATE[ep].stalled.load(Ordering::Relaxed),
+        Direction::Out => OUT_STATE[ep].stalled.load(Ordering::Relaxed),
     }
 }
 
@@ -258,9 +390,13 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
                         regs::clear_transfer(regs);
                         EP0_WAKER.wake();
                     } else if ep < MAX_NR_EP {
-                        regs::ep_tx_ctrl_flip_tog(regs, ep, EpTxResponse::NAK);
-                        IN_STATE[ep].ready.store(true, Ordering::Release);
-                        regs::clear_transfer(regs);
+                        // With `clear_transfer`, in one go: a halt cleared from a context that
+                        // preempts this handler must not see this transaction still pending.
+                        critical_section::with(|_| {
+                            in_done(regs, ep);
+                            IN_STATE[ep].ready.store(true, Ordering::Release);
+                            regs::clear_transfer(regs);
+                        });
                         IN_STATE[ep].waker.wake();
                     } else {
                         error!("[USBFS] Unexpected EP: {} got token: {:#x}", ep, token.to_bits());
@@ -284,10 +420,12 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
                     } else if ep < MAX_NR_EP {
                         if status.tog_ok {
                             let len = regs::rx_len(regs);
-                            regs::ep_rx_ctrl_flip_tog(regs, ep, EpRxResponse::NAK);
-                            OUT_STATE[ep].len.store(len, Ordering::Relaxed);
-                            OUT_STATE[ep].ready.store(true, Ordering::Release);
-                            regs::clear_transfer(regs);
+                            critical_section::with(|_| {
+                                out_done(regs, ep);
+                                OUT_STATE[ep].len.store(len, Ordering::Relaxed);
+                                OUT_STATE[ep].ready.store(true, Ordering::Release);
+                                regs::clear_transfer(regs);
+                            });
                             OUT_STATE[ep].waker.wake();
                         } else {
                             // Retransmitted OUT packet: leave endpoint armed.
@@ -838,12 +976,12 @@ where
         }
     }
 
-    fn endpoint_set_stalled(&mut self, _ep_addr: EndpointAddress, _stalled: bool) {
-        todo!()
+    fn endpoint_set_stalled(&mut self, ep_addr: EndpointAddress, stalled: bool) {
+        set_endpoint_stalled::<T>(ep_addr, stalled);
     }
 
-    fn endpoint_is_stalled(&mut self, _ep_addr: EndpointAddress) -> bool {
-        todo!()
+    fn endpoint_is_stalled(&mut self, ep_addr: EndpointAddress) -> bool {
+        is_endpoint_stalled(ep_addr)
     }
 
     async fn remote_wakeup(&mut self) -> Result<(), embassy_usb_driver::Unsupported> {

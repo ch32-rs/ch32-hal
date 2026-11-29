@@ -2,13 +2,13 @@ use core::marker::PhantomData;
 use core::sync::atomic::{fence, AtomicBool, Ordering};
 use core::task::Poll;
 
-use embassy_usb_driver::{Direction, EndpointError, EndpointInfo, Unsupported};
+use embassy_usb_driver::{Direction, EndpointError, EndpointInfo, EndpointType, Unsupported};
 use futures::future::poll_fn;
 
 use super::regs::{self, EpRxResponse, EpTxResponse};
 use super::{
-    bus_rst_pending, ep_buf_addr, ep_is_bidir, setup_pending, take_setup, Instance, EP0_WAKER, EP_MAX_PACKET_SIZE,
-    IN_STATE, OUT_STATE,
+    bus_rst_pending, ep_buf_addr, ep_is_bidir, is_endpoint_stalled, set_endpoint_stalled, setup_pending, take_setup,
+    Instance, EP0_WAKER, EP_MAX_PACKET_SIZE, IN_STATE, OUT_STATE,
 };
 use crate::usb::{Dir, EndpointDataBuffer, In, Out};
 
@@ -51,9 +51,14 @@ struct TxDropGuard<T: Instance> {
 impl<T: Instance> Drop for TxDropGuard<T> {
     fn drop(&mut self) {
         if !self.completed {
+            // Cancelled or failed: disarm, but leave a halt in place.
             critical_section::with(|_| {
-                regs::ep_tx_ctrl_set_res(T::regs(), self.ep, EpTxResponse::NAK);
-                IN_STATE[self.ep].ready.store(false, Ordering::Relaxed);
+                let st = &IN_STATE[self.ep];
+                st.armed.store(false, Ordering::Relaxed);
+                if !st.stalled.load(Ordering::Relaxed) {
+                    regs::ep_tx_ctrl_set_res(T::regs(), self.ep, EpTxResponse::NAK);
+                }
+                st.ready.store(false, Ordering::Relaxed);
             });
         }
     }
@@ -68,9 +73,14 @@ struct RxDropGuard<T: Instance> {
 impl<T: Instance> Drop for RxDropGuard<T> {
     fn drop(&mut self) {
         if !self.completed {
+            // Cancelled or failed: disarm, but leave a halt in place.
             critical_section::with(|_| {
-                regs::ep_rx_ctrl_set_res(T::regs(), self.ep, EpRxResponse::NAK);
-                OUT_STATE[self.ep].ready.store(false, Ordering::Relaxed);
+                let st = &OUT_STATE[self.ep];
+                st.armed.store(false, Ordering::Relaxed);
+                if !st.stalled.load(Ordering::Relaxed) {
+                    regs::ep_rx_ctrl_set_res(T::regs(), self.ep, EpRxResponse::NAK);
+                }
+                st.ready.store(false, Ordering::Relaxed);
             });
         }
     }
@@ -132,12 +142,16 @@ impl<'d, T: Instance, D: Dir, const SIZE: usize> embassy_usb_driver::Endpoint fo
         self.wait_enabled_internal().await
     }
 
-    fn set_stall(&mut self, _stalled: bool) -> Result<(), Unsupported> {
-        Err(Unsupported)
+    fn set_stall(&mut self, stalled: bool) -> Result<(), Unsupported> {
+        // Control endpoints have no halt feature (USB 2.0, 9.4.5): ignored, as the trait allows.
+        if self.info.ep_type != EndpointType::Control {
+            set_endpoint_stalled::<T>(self.info.addr, stalled);
+        }
+        Ok(())
     }
 
     fn is_stalled(&self) -> Result<bool, Unsupported> {
-        Err(Unsupported)
+        Ok(self.info.ep_type != EndpointType::Control && is_endpoint_stalled(self.info.addr))
     }
 }
 
@@ -176,9 +190,14 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endp
             _phantom: PhantomData,
         };
         critical_section::with(|_| {
-            IN_STATE[ep].ready.store(false, Ordering::Relaxed);
+            let st = &IN_STATE[ep];
+            st.ready.store(false, Ordering::Relaxed);
+            st.armed.store(true, Ordering::Relaxed);
             regs::set_ep_t_len(regs, ep, buf.len() as u16);
-            regs::ep_tx_ctrl_set_res(regs, ep, EpTxResponse::ACK);
+            // Halted: the packet waits for the halt to be cleared.
+            if !st.stalled.load(Ordering::Relaxed) {
+                regs::ep_tx_ctrl_set_res(regs, ep, EpTxResponse::ACK);
+            }
         });
 
         let res = poll_fn(|ctx| {
@@ -226,8 +245,13 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointOut for End
             _phantom: PhantomData,
         };
         critical_section::with(|_| {
-            OUT_STATE[ep].ready.store(false, Ordering::Relaxed);
-            regs::ep_rx_ctrl_set_res(regs, ep, EpRxResponse::ACK);
+            let st = &OUT_STATE[ep];
+            st.ready.store(false, Ordering::Relaxed);
+            st.armed.store(true, Ordering::Relaxed);
+            // Halted: the read waits for the halt to be cleared.
+            if !st.stalled.load(Ordering::Relaxed) {
+                regs::ep_rx_ctrl_set_res(regs, ep, EpRxResponse::ACK);
+            }
         });
 
         let res = poll_fn(|ctx| {
