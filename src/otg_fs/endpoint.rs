@@ -189,8 +189,13 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endp
             completed: false,
             _phantom: PhantomData,
         };
-        critical_section::with(|_| {
+        // The enabled check and the arming in one go: the bus task may reconfigure in between.
+        let armed = critical_section::with(|_| {
+            if !self.is_enabled() {
+                return false;
+            }
             let st = &IN_STATE[ep];
+            st.invalidated.store(false, Ordering::Relaxed);
             st.ready.store(false, Ordering::Relaxed);
             st.armed.store(true, Ordering::Relaxed);
             regs::set_ep_t_len(regs, ep, buf.len() as u16);
@@ -198,19 +203,28 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endp
             if !st.stalled.load(Ordering::Relaxed) {
                 regs::ep_tx_ctrl_set_res(regs, ep, EpTxResponse::ACK);
             }
+            true
         });
+        if !armed {
+            return Err(EndpointError::Disabled);
+        }
 
         let res = poll_fn(|ctx| {
             IN_STATE[ep].waker.register(ctx.waker());
 
-            if IN_STATE[ep].ready.load(Ordering::Acquire) {
-                IN_STATE[ep].ready.store(false, Ordering::Relaxed);
-                Poll::Ready(Ok(()))
-            } else if !self.is_enabled() || bus_rst_pending() {
-                Poll::Ready(Err(EndpointError::Disabled))
-            } else {
-                Poll::Pending
-            }
+            critical_section::with(|_| {
+                if IN_STATE[ep].invalidated.load(Ordering::Relaxed) {
+                    // Disabled or enabled again since this write was armed.
+                    Poll::Ready(Err(EndpointError::Disabled))
+                } else if IN_STATE[ep].ready.load(Ordering::Acquire) {
+                    IN_STATE[ep].ready.store(false, Ordering::Relaxed);
+                    Poll::Ready(Ok(()))
+                } else if !self.is_enabled() || bus_rst_pending() {
+                    Poll::Ready(Err(EndpointError::Disabled))
+                } else {
+                    Poll::Pending
+                }
+            })
         })
         .await;
 
@@ -244,32 +258,52 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointOut for End
             completed: false,
             _phantom: PhantomData,
         };
-        critical_section::with(|_| {
+        // The enabled check and the arming in one go: the bus task may reconfigure in between.
+        let armed = critical_section::with(|_| {
+            if !self.is_enabled() {
+                return false;
+            }
             let st = &OUT_STATE[ep];
+            st.invalidated.store(false, Ordering::Relaxed);
             st.ready.store(false, Ordering::Relaxed);
             st.armed.store(true, Ordering::Relaxed);
             // Halted: the read waits for the halt to be cleared.
             if !st.stalled.load(Ordering::Relaxed) {
                 regs::ep_rx_ctrl_set_res(regs, ep, EpRxResponse::ACK);
             }
+            true
         });
+        if !armed {
+            return Err(EndpointError::Disabled);
+        }
 
         let res = poll_fn(|ctx| {
             OUT_STATE[ep].waker.register(ctx.waker());
 
-            if OUT_STATE[ep].ready.load(Ordering::Acquire) {
-                OUT_STATE[ep].ready.store(false, Ordering::Relaxed);
-                let len = OUT_STATE[ep].len.load(Ordering::Relaxed) as usize;
-                if len > usize::from(EP_MAX_PACKET_SIZE) || len > buf.len() {
-                    Poll::Ready(Err(EndpointError::BufferOverflow))
+            // Invalidation, completion and length together, so a reconfiguration cannot slip in.
+            let taken = critical_section::with(|_| {
+                if OUT_STATE[ep].invalidated.load(Ordering::Relaxed) {
+                    // Disabled or enabled again since this read was armed.
+                    Some(Err(EndpointError::Disabled))
+                } else if OUT_STATE[ep].ready.load(Ordering::Acquire) {
+                    OUT_STATE[ep].ready.store(false, Ordering::Relaxed);
+                    Some(Ok(OUT_STATE[ep].len.load(Ordering::Relaxed) as usize))
+                } else if !self.is_enabled() || bus_rst_pending() {
+                    Some(Err(EndpointError::Disabled))
                 } else {
+                    None
+                }
+            });
+            match taken {
+                None => Poll::Pending,
+                Some(Err(e)) => Poll::Ready(Err(e)),
+                Some(Ok(len)) if len > usize::from(EP_MAX_PACKET_SIZE) || len > buf.len() => {
+                    Poll::Ready(Err(EndpointError::BufferOverflow))
+                }
+                Some(Ok(len)) => {
                     unsafe { dma_read_volatile(rx_addr, &mut buf[..len]) };
                     Poll::Ready(Ok(len))
                 }
-            } else if !self.is_enabled() || bus_rst_pending() {
-                Poll::Ready(Err(EndpointError::Disabled))
-            } else {
-                Poll::Pending
             }
         })
         .await;
