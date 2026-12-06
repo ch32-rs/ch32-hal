@@ -1003,6 +1003,13 @@ impl<'a, W: Word> Drop for ReadableRingBuffer<'a, W> {
 }
 
 /// Ringbuffer for writing data using DMA circular mode.
+///
+/// Laps are counted by the channel's transfer-complete interrupt, which has to run once for every
+/// lap: use the buffer from code that interrupt can preempt, do not hold it off (critical section,
+/// higher-priority interrupt) across the end of a lap and the next write, and make the buffer long
+/// enough that a lap lasts longer than that interrupt takes to run. Otherwise a lap can go
+/// uncounted and a write can succeed after the DMA has played old data in its place. The count
+/// wraps too: fewer than `usize::MAX` laps must end between two writes (an empty one is enough).
 pub struct WritableRingBuffer<'a, W: Word> {
     channel: Peri<'a, AnyChannel>,
     ringbuf: WritableDmaRingBuffer<'a, W>,
@@ -1048,6 +1055,7 @@ impl<'a, W: Word> WritableRingBuffer<'a, W> {
     ///
     /// You must call this after creating it for it to work.
     pub fn start(&mut self) {
+        self.ringbuf.set_started();
         self.channel.start()
     }
 
@@ -1058,18 +1066,33 @@ impl<'a, W: Word> WritableRingBuffer<'a, W> {
 
     /// Write elements directly to the raw buffer.
     /// This can be used to fill the buffer before starting the DMA transfer.
+    ///
+    /// Until then the buffer's whole content counts as one lap written. The elements go to the
+    /// start of the buffer and become all that the DMA plays before what [`write`](Self::write)
+    /// adds; a `buf` longer than the buffer is cut to its length. Returns the number of elements
+    /// written and the free space left. Fails once the transfer has started, until
+    /// [`reset`](Self::reset).
     #[allow(dead_code)]
     pub fn write_immediate(&mut self, buf: &[W]) -> Result<(usize, usize), OverrunError> {
         self.ringbuf.write_immediate(buf)
     }
 
-    /// Write elements from the ring buffer
-    /// Return a tuple of the length written and the length remaining in the buffer
+    /// Write elements to the ring buffer, after those waiting for the DMA.
+    /// Return a tuple of the length written and the free space left in the buffer.
+    ///
+    /// OverrunError is returned once the DMA has caught up with the elements written, as it may
+    /// then have played old data in place of the next ones, and from then on until the buffer is
+    /// cleared. See the type's documentation for what the channel's interrupt needs; a DMA position
+    /// seen to go back, which only two laps left uncounted explain, fails the same way.
     pub fn write(&mut self, buf: &[W]) -> Result<(usize, usize), OverrunError> {
         self.ringbuf.write(&mut DmaCtrlImpl(self.channel.reborrow()), buf)
     }
 
     /// Write an exact number of elements to the ringbuffer.
+    ///
+    /// Returns the free space left after the last write, and fails as [`write`](Self::write)
+    /// does. If the future is dropped before it completes, the elements already written stay in
+    /// the buffer and their number is lost; call `write` in a loop to keep count.
     pub async fn write_exact(&mut self, buffer: &[W]) -> Result<usize, OverrunError> {
         self.ringbuf
             .write_exact(&mut DmaCtrlImpl(self.channel.reborrow()), buffer)
