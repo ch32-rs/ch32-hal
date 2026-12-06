@@ -342,6 +342,10 @@ impl<'a, W: Word> ReadableDmaRingBuffer<'a, W> {
 /// those cannot be taken back: every write fails from then on, until the buffer is cleared. The same goes
 /// once the DMA's position is lost, seen behind where it was: two laps have then ended with their
 /// interrupt held off.
+///
+/// Writes also fail once the DMA is stopped, until the buffer is cleared: a channel enabled again
+/// starts from the start of the buffer, not where it stopped, so what was written for the rest of
+/// the lap would not come next.
 pub struct WritableDmaRingBuffer<'a, W: Word> {
     pub(crate) dma_buf: &'a mut [W],
     /// What the DMA has read, as last seen.
@@ -352,6 +356,8 @@ pub struct WritableDmaRingBuffer<'a, W: Word> {
     failed: bool,
     /// New or cleared, and not started since: the DMA stands at word 0.
     ready: bool,
+    /// Started, then stopped: cleared by `clear`.
+    stopped: bool,
 }
 
 impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
@@ -363,6 +369,7 @@ impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
             write_index: Default::default(),
             failed: false,
             ready: true,
+            stopped: false,
         };
         ringbuf.write_index.advance(ringbuf.cap(), ringbuf.cap());
         ringbuf
@@ -383,12 +390,32 @@ impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
         self.write_index.advance(self.cap(), self.cap());
         self.failed = false;
         self.ready = true;
+        self.stopped = false;
     }
 
     /// Record that the DMA is started: its position moves from now on, so
     /// [`write_immediate`](Self::write_immediate) is refused until the next [`clear`](Self::clear).
     pub fn set_started(&mut self) {
         self.ready = false;
+        self.stopped = false;
+    }
+
+    /// Record that the DMA was stopped after being started: writes are refused until the next
+    /// [`clear`](Self::clear). Before the first start, nothing changes.
+    pub fn set_stopped(&mut self) {
+        if !self.ready {
+            self.stopped = true;
+        }
+    }
+
+    /// Whether the DMA was stopped after being started, and the buffer not cleared since.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Whether the DMA is started and not stopped since.
+    pub fn is_started(&self) -> bool {
+        !self.ready && !self.stopped
     }
 
     /// The capacity of the ringbuffer
@@ -423,7 +450,17 @@ impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
     ///
     /// If the future is dropped before it completes, the elements already written stay in the
     /// buffer and their number is lost; call [`write`](Self::write) in a loop to keep count.
+    ///
+    /// Before the DMA is started, nothing would free space: fails, writing nothing, if `buffer`
+    /// does not fit in the free space.
     pub async fn write_exact(&mut self, dma: &mut impl DmaCtrl, buffer: &[W]) -> Result<usize, OverrunError> {
+        if self.ready {
+            let cap = self.cap();
+            let free = cap - self.write_index.diff(cap, &self.read_index) as usize;
+            if buffer.len() > free {
+                return Err(OverrunError);
+            }
+        }
         let mut written_data = 0;
         let buffer_len = buffer.len();
 
@@ -455,9 +492,9 @@ impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
     /// its lap, and from then on until [`clear`](Self::clear); the same once the DMA's position is
     /// lost (see the type's documentation). When that is seen before the copy, nothing is copied;
     /// when it is seen after the copy, the copied elements stay in the buffer and the DMA may play
-    /// them.
+    /// them. Fails also while the DMA is stopped, copying nothing.
     pub fn write(&mut self, dma: &mut impl DmaCtrl, buf: &[W]) -> Result<(usize, usize), OverrunError> {
-        if self.failed {
+        if self.failed || self.stopped {
             return Err(OverrunError);
         }
         let free = self.sync_free(dma)?;

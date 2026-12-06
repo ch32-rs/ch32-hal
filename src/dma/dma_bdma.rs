@@ -1010,6 +1010,7 @@ impl<'a, W: Word> Drop for ReadableRingBuffer<'a, W> {
 /// enough that a lap lasts longer than that interrupt takes to run. Otherwise a lap can go
 /// uncounted and a write can succeed after the DMA has played old data in its place. The count
 /// wraps too: fewer than `usize::MAX` laps must end between two writes (an empty one is enough).
+/// That interrupt's handler comes with the `rt` feature.
 pub struct WritableRingBuffer<'a, W: Word> {
     channel: Peri<'a, AnyChannel>,
     ringbuf: WritableDmaRingBuffer<'a, W>,
@@ -1017,6 +1018,18 @@ pub struct WritableRingBuffer<'a, W: Word> {
 
 impl<'a, W: Word> WritableRingBuffer<'a, W> {
     /// Create a new ring buffer.
+    ///
+    /// `options` sets the priority and the peripheral increment; the circular mode and both
+    /// interrupts (half and complete transfer) are turned on, the memory-to-memory mode off.
+    ///
+    /// # Safety
+    ///
+    /// `peri_addr` must be the data register of the peripheral `_request` selects, taking words of
+    /// `W`'s size (with the peripheral increment, every address the DMA then writes must be one),
+    /// and the DMA must be able to read `buffer` (see the reference manual for its address
+    /// limits). The buffer and those registers must stay valid, and used by nothing else that
+    /// conflicts, until the transfer has stopped: dropping the ring buffer stops it, forgetting it
+    /// (`core::mem::forget`) leaves the channel running.
     pub unsafe fn new(
         channel: Peri<'a, impl Channel>,
         _request: Request,
@@ -1031,8 +1044,13 @@ impl<'a, W: Word> WritableRingBuffer<'a, W> {
         let data_size = W::size();
         let buffer_ptr = buffer.as_mut_ptr();
 
+        // Woken at half transfer too: a writer that keeps the buffer full then has half a lap to
+        // write the next half in.
+        options.half_transfer_ir = true;
         options.complete_transfer_ir = true;
         options.circular = true;
+        // The peripheral's requests pace the ring; the memory-to-memory mode would not wait for them.
+        options.memory_to_memory = false;
 
         channel.configure(
             _request,
@@ -1054,13 +1072,49 @@ impl<'a, W: Word> WritableRingBuffer<'a, W> {
     /// Start the ring buffer operation.
     ///
     /// You must call this after creating it for it to work.
+    ///
+    /// After a stop, the buffer is [`reset`](Self::reset) first and the DMA plays it again from its
+    /// start, its whole content counting as one lap written: a channel enabled again starts from
+    /// the start of the buffer, not where it stopped. To send other data, `reset`, then
+    /// [`write_immediate`](Self::write_immediate), then `start`.
     pub fn start(&mut self) {
+        // Running already: nothing to do (its configuration is not written while enabled).
+        if self.ringbuf.is_started() {
+            return;
+        }
+        if self.ringbuf.is_stopped() {
+            self.reset();
+        }
         self.ringbuf.set_started();
         self.channel.start()
     }
 
-    /// Clear all data in the ring buffer.
+    /// Start the transfer again from the start of the buffer, whose content is played once more.
+    ///
+    /// The buffer is [`reset`](Self::reset): its content counts as one lap written, and writes no
+    /// longer fail. A running transfer is stopped for it, then started again; a stopped one stays
+    /// stopped, ready for the next [`start`](Self::start). To refill a running buffer with
+    /// [`write_immediate`](Self::write_immediate) first, stop it, then `reset` it instead.
     pub fn clear(&mut self) {
+        let running = self.ringbuf.is_started();
+        self.request_stop();
+        self.reset();
+        if running {
+            self.start();
+        }
+    }
+
+    /// Reset a stopped ring buffer: the next [`start`](Self::start) plays it from its start, its
+    /// whole content counting as one lap written, and writes no longer fail.
+    ///
+    /// The buffer must not be running: a running one panics in debug builds and is stopped here
+    /// otherwise.
+    pub fn reset(&mut self) {
+        debug_assert!(!self.ringbuf.is_started(), "reset of a running ring buffer");
+        self.channel.request_pause();
+        while self.channel.is_running() {}
+        fence(Ordering::SeqCst);
+        self.channel.set_count(self.ringbuf.cap() as u16);
         self.ringbuf.clear(&mut DmaCtrlImpl(self.channel.reborrow()));
     }
 
@@ -1068,9 +1122,11 @@ impl<'a, W: Word> WritableRingBuffer<'a, W> {
     /// This can be used to fill the buffer before starting the DMA transfer.
     ///
     /// Until then the buffer's whole content counts as one lap written. The elements go to the
-    /// start of the buffer and become all that the DMA plays before what [`write`](Self::write)
-    /// adds; a `buf` longer than the buffer is cut to its length. Returns the number of elements
-    /// written and the free space left. Fails once the transfer has started, until
+    /// start of the buffer and become all that waits for the DMA, in place of what was written
+    /// before: it plays them, then what [`write`](Self::write) adds after them (if nothing comes
+    /// in time, it plays on into the rest of the buffer and the next write fails). An empty `buf`
+    /// changes nothing; one longer than the buffer is cut to its length. Returns the number of
+    /// elements written and the free space left. Fails once the transfer has started, until
     /// [`reset`](Self::reset).
     #[allow(dead_code)]
     pub fn write_immediate(&mut self, buf: &[W]) -> Result<(usize, usize), OverrunError> {
@@ -1082,8 +1138,12 @@ impl<'a, W: Word> WritableRingBuffer<'a, W> {
     ///
     /// OverrunError is returned once the DMA has caught up with the elements written, as it may
     /// then have played old data in place of the next ones, and from then on until the buffer is
-    /// cleared. See the type's documentation for what the channel's interrupt needs; a DMA position
-    /// seen to go back, which only two laps left uncounted explain, fails the same way.
+    /// reset (by [`reset`](Self::reset) or [`clear`](Self::clear)). See the type's documentation
+    /// for what the channel's interrupt needs; a DMA position seen to go back, which only two laps
+    /// left uncounted explain, fails the same way. Seen before the copy, nothing is written; seen
+    /// only after it, the elements copied stay in the buffer and the DMA may play them. It is also
+    /// returned, without writing, while the transfer is stopped: [`start`](Self::start) plays the
+    /// buffer again from its start.
     pub fn write(&mut self, buf: &[W]) -> Result<(usize, usize), OverrunError> {
         self.ringbuf.write(&mut DmaCtrlImpl(self.channel.reborrow()), buf)
     }
@@ -1092,7 +1152,11 @@ impl<'a, W: Word> WritableRingBuffer<'a, W> {
     ///
     /// Returns the free space left after the last write, and fails as [`write`](Self::write)
     /// does. If the future is dropped before it completes, the elements already written stay in
-    /// the buffer and their number is lost; call `write` in a loop to keep count.
+    /// the buffer and their number is lost; call `write` in a loop to keep count. Before
+    /// [`start`](Self::start), nothing would free space: fails, writing nothing, if `buffer` does
+    /// not fit in the free space. It is woken at the half-transfer and transfer-complete
+    /// interrupts: if the peripheral stops asking for data in between, it waits until something
+    /// else wakes it.
     pub async fn write_exact(&mut self, buffer: &[W]) -> Result<usize, OverrunError> {
         self.ringbuf
             .write_exact(&mut DmaCtrlImpl(self.channel.reborrow()), buffer)
@@ -1104,46 +1168,45 @@ impl<'a, W: Word> WritableRingBuffer<'a, W> {
         self.ringbuf.cap()
     }
 
-    /// Set a waker to be woken when at least one byte is received.
+    /// Set a waker to be woken at the channel's half-transfer and transfer-complete interrupts,
+    /// when the DMA has read half a buffer more (once if both come together).
     pub fn set_waker(&mut self, waker: &Waker) {
         DmaCtrlImpl(self.channel.reborrow()).set_waker(waker);
     }
 
     /// Request DMA to stop.
     ///
-    /// This doesn't immediately stop the transfer, you have to wait until [`is_running`](Self::is_running) returns false.
+    /// The channel stops at once and keeps its configuration. Writes fail until
+    /// [`reset`](Self::reset), [`clear`](Self::clear) or the next [`start`](Self::start), which plays
+    /// the buffer again from its start. Before the first start, nothing changes.
     pub fn request_stop(&mut self) {
-        self.channel.request_stop()
+        self.channel.request_pause();
+        self.ringbuf.set_stopped();
     }
 
     /// Return whether DMA is still running.
     ///
-    /// If this returns `false`, it can be because either the transfer finished, or
-    /// it was requested to stop early with [`request_stop`](Self::request_stop).
+    /// If this returns `false`, the transfer has not been started, or it was stopped.
     pub fn is_running(&mut self) -> bool {
         self.channel.is_running()
     }
 
-    /// Stop the DMA transfer and await until the buffer is empty.
+    /// Stop the DMA transfer at once.
     ///
-    /// This disables the DMA transfer's circular mode so that the transfer
-    /// stops when all available data has been written.
-    ///
-    /// This is designed to be used with streaming output data such as the
-    /// I2S/SAI or DAC.
+    /// This stops the channel (see [`request_stop`](Self::request_stop)) and waits until it reads
+    /// as disabled. What the DMA has already handed to the peripheral still goes out (for a USART,
+    /// its data register and its shift register); what waits in the buffer does not.
     pub async fn stop(&mut self) {
-        self.channel.disable_circular_mode();
-        //wait until cr.susp reads as true
-        poll_fn(|cx| {
-            self.set_waker(cx.waker());
-            self.channel.poll_stop()
-        })
-        .await
+        self.request_stop();
+        // The enable bit is written by software and reads back cleared at once.
+        while self.is_running() {}
+        fence(Ordering::SeqCst);
     }
 }
 
 impl<'a, W: Word> Drop for WritableRingBuffer<'a, W> {
     fn drop(&mut self) {
+        // The DMA no longer reads the buffer once the channel reads as disabled.
         self.request_stop();
         while self.is_running() {}
 
