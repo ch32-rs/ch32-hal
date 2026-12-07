@@ -131,8 +131,6 @@ pub(crate) struct EpState {
     pub(crate) last_frame: AtomicU16,
     /// isochronous OUT: the packet size the slots are marked over
     pub(crate) max_len: AtomicU16,
-    /// isochronous OUT: the shortest packet since enabled (marks below it get overwritten)
-    pub(crate) min_len: AtomicU16,
     /// isochronous OUT: the armed slot's address
     pub(crate) armed_slot: AtomicU32,
     /// bulk / interrupt: R_TOG / T_TOG after the last packet taken / sent (DATA1: true)
@@ -157,7 +155,6 @@ impl EpState {
         overruns: AtomicU32::new(0),
         last_frame: AtomicU16::new(NO_FRAME),
         max_len: AtomicU16::new(0),
-        min_len: AtomicU16::new(0),
         armed_slot: AtomicU32::new(0),
         tog: AtomicBool::new(false),
     };
@@ -488,9 +485,6 @@ fn iso_out_check(r: crate::pac::usbhs::Usb, d: crate::pac::usbhs::Usbd, entry: O
                 marked_len(slot, max) as u16
             }
         };
-        if len != 0 && len < s.min_len.load(Ordering::Relaxed) {
-            s.min_len.store(len, Ordering::Relaxed);
-        }
         let n = s.slots.load(Ordering::Relaxed);
         let mut head = s.head.load(Ordering::Relaxed);
         // what the slot to arm holds (marks past it are still there)
@@ -505,8 +499,7 @@ fn iso_out_check(r: crate::pac::usbhs::Usb, d: crate::pac::usbhs::Usbd, entry: O
             s.overruns
                 .store(s.overruns.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
         }
-        let from = s.min_len.load(Ordering::Relaxed) as usize;
-        iso_out_arm(d, ep, s.slot_addr(head), from, dirty.min(max));
+        iso_out_arm(d, ep, s.slot_addr(head), dirty.min(max));
         s.waker.wake();
     }
 }
@@ -541,14 +534,14 @@ fn marked_len(slot: u32, max: usize) -> usize {
     ((w - 1) * 4 + b).min(max)
 }
 
-/// Point isochronous OUT endpoint `ep` at the slot at `addr`, marked empty: its first word
-/// and its bytes `from..dirty` are marked again -- past `dirty` they still are, and below
-/// `from` (no packet is that short) the next packet overwrites them.
-fn iso_out_arm(d: crate::pac::usbhs::Usbd, ep: usize, addr: u32, from: usize, dirty: usize) {
+/// Point isochronous OUT endpoint `ep` at the slot at `addr`, marked empty: its bytes up to
+/// `dirty` (what its last packet covered) are marked again, all of them, as the next packet
+/// may be shorter than any before -- past `dirty` they still are.
+fn iso_out_arm(d: crate::pac::usbhs::Usbd, ep: usize, addr: u32, dirty: usize) {
     let words = addr as *mut u32;
     // SAFETY: a slot of this endpoint, not the reader's, word aligned
     unsafe { core::ptr::write_volatile(words, ISO_OUT_MARK) };
-    for i in (from / 4).max(1)..dirty.div_ceil(4) {
+    for i in 1..dirty.div_ceil(4) {
         unsafe { core::ptr::write_volatile(words.add(i), ISO_OUT_MARK) };
     }
     OUT_STATE[ep].armed_slot.store(addr, Ordering::Relaxed);
@@ -1309,9 +1302,8 @@ impl<'d, T: Instance> embassy_usb_driver::Bus for Bus<'d, T> {
                         for k in 0..s.slots.load(Ordering::Relaxed) {
                             s.lens[k as usize].store(max as u16, Ordering::Relaxed);
                         }
-                        s.min_len.store(max as u16, Ordering::Relaxed);
                         for k in (0..s.slots.load(Ordering::Relaxed)).rev() {
-                            iso_out_arm(d, index, s.slot_addr(k), 0, max);
+                            iso_out_arm(d, index, s.slot_addr(k), max);
                         }
                     } else {
                         d.ep_rx_dma(index - 1).write_value(s.slot_addr(0));
