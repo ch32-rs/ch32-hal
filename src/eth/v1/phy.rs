@@ -15,6 +15,9 @@ pub trait Phy {
     /// Initialize the PHY (enable autonegotiation, etc).
     fn phy_init(&mut self, smi: &mut Smi) -> Result<(), SmiError>;
     /// Poll the link state. Returns true if link is up.
+    ///
+    /// An idle network stack may not poll again when the link changes:
+    /// implementations ask through `cx` to be polled again.
     fn poll_link(&mut self, smi: &mut Smi, cx: &mut Context) -> Result<bool, SmiError>;
     /// Duplex mode of the established link (called on each link-up).
     /// Returns true for full duplex. The default keeps the MAC in full duplex.
@@ -41,6 +44,25 @@ pub trait Phy {
 /// configured MDC (144 MHz / 58), 30 000 reads of 64 cycles take at least 770 ms.
 const RESET_POLL_LIMIT: usize = 30_000;
 
+/// Interval between link polls, as embassy-stm32 does for its PHYs and as the
+/// CH32V20x driver (`eth::v10m`) already does.
+#[cfg(feature = "embassy")]
+const LINK_POLL_INTERVAL: embassy_time::Duration = embassy_time::Duration::from_millis(500);
+
+/// Ask to be polled again after `LINK_POLL_INTERVAL`. Without the `embassy`
+/// feature there is no timer: the caller reads the link at its own pace.
+fn poll_again(cx: &mut Context) {
+    #[cfg(feature = "embassy")]
+    {
+        use core::future::Future;
+        let mut timer = embassy_time::Timer::after(LINK_POLL_INTERVAL);
+        // The time queue keeps the waker after the timer is dropped.
+        let _ = core::pin::Pin::new(&mut timer).poll(cx);
+    }
+    #[cfg(not(feature = "embassy"))]
+    let _ = cx;
+}
+
 /// MII PHY register constants.
 mod phy_regs {
     pub const BCR: u8 = 0x00;
@@ -57,6 +79,10 @@ mod phy_regs {
 }
 
 /// Generic PHY driver that works with IEEE 802.3 compliant PHYs.
+///
+/// With the `embassy` feature, the link is polled again every 500 ms through the
+/// `Context` given to `link_state`. Without it, call `link_state` regularly to
+/// see the link change.
 ///
 /// For the CH32V307 built-in 10M PHY, use [`InternalPhy`] instead.
 pub struct GenericPhy {
@@ -94,13 +120,16 @@ impl Phy for GenericPhy {
         )
     }
 
-    fn poll_link(&mut self, smi: &mut Smi, _cx: &mut Context) -> Result<bool, SmiError> {
+    fn poll_link(&mut self, smi: &mut Smi, cx: &mut Context) -> Result<bool, SmiError> {
+        poll_again(cx);
         let bsr = smi.read(self.phy_addr, phy_regs::BSR)?;
         Ok(bsr & phy_regs::BSR_LINK_UP != 0)
     }
 }
 
 /// Driver for the CH32V307 built-in 10M PHY at SMI address 1.
+///
+/// The link is polled as by [`GenericPhy`].
 pub struct InternalPhy {
     phy: GenericPhy,
 }
