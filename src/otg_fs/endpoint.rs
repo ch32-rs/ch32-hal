@@ -7,8 +7,8 @@ use futures::future::poll_fn;
 
 use super::regs::{self, EpRxResponse, EpTxResponse};
 use super::{
-    bus_rst_pending, ep_buf_addr, ep_is_bidir, is_endpoint_stalled, set_endpoint_stalled, setup_pending, take_setup,
-    Instance, EP0_WAKER, EP_MAX_PACKET_SIZE, IN_STATE, OUT_STATE,
+    ack_stale_end, bus_rst_pending, ep_buf_addr, ep_is_bidir, is_endpoint_stalled, set_endpoint_stalled, setup_pending,
+    take_setup, Instance, EP0_WAKER, EP_MAX_PACKET_SIZE, IN_STATE, OUT_STATE,
 };
 use crate::usb::{Dir, EndpointDataBuffer, In, Out};
 
@@ -42,6 +42,9 @@ unsafe fn dma_write_volatile(base: usize, buf: &[u8]) {
     fence(Ordering::Release);
 }
 
+/// Disarms EP0 when a control stage ends early (new SETUP, bus reset). Endpoints 1 to 7 have no
+/// such guard: a cancelled `read` or `write` leaves its packet armed, and the next transfer of
+/// that direction takes it over.
 struct TxDropGuard<T: Instance> {
     ep: usize,
     completed: bool,
@@ -159,10 +162,6 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endp
     async fn write(&mut self, buf: &[u8]) -> Result<(), EndpointError> {
         let ep = self.info.addr.index();
         trace!("endpoint {} IN", ep);
-        if !self.is_enabled() {
-            error!("write to disabled ep {}", ep);
-            return Err(EndpointError::Disabled);
-        }
         if buf.len() > usize::from(self.info.max_packet_size) {
             return Err(EndpointError::BufferOverflow);
         }
@@ -172,6 +171,37 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endp
         if base == 0 {
             return Err(EndpointError::Disabled);
         }
+        let st = &IN_STATE[ep];
+
+        // The enabled check and the start in one go: from here on, a reconfiguration ends this
+        // write with `Disabled`.
+        let started = critical_section::with(|_| {
+            if !self.is_enabled() || bus_rst_pending() {
+                return false;
+            }
+            st.invalidated.store(false, Ordering::Relaxed);
+            true
+        });
+        if !started {
+            error!("write to disabled ep {}", ep);
+            return Err(EndpointError::Disabled);
+        }
+
+        // A write cancelled earlier left its packet armed: it still goes out when the host reads
+        // it. Wait for that end before touching the buffer, which the hardware may be reading.
+        poll_fn(|ctx| {
+            st.waker.register(ctx.waker());
+            critical_section::with(|_| {
+                if st.invalidated.load(Ordering::Relaxed) || !self.is_enabled() || bus_rst_pending() {
+                    Poll::Ready(Err(EndpointError::Disabled))
+                } else if st.armed.load(Ordering::Relaxed) {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Ok(()))
+                }
+            })
+        })
+        .await?;
 
         // Hardware layout (`BUF_MOD = 0`): bidirectional endpoint numbers keep
         // `RX_EN = 1` whenever `TX_EN = 1`, so `IN` always lives at `base + 64`
@@ -184,18 +214,12 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endp
         };
         unsafe { dma_write_volatile(base + tx_offset, buf) };
 
-        let mut guard = TxDropGuard::<T> {
-            ep,
-            completed: false,
-            _phantom: PhantomData,
-        };
-        // The enabled check and the arming in one go: the bus task may reconfigure in between.
+        // The checks and the arming in one go: the bus task may reconfigure in between.
         let armed = critical_section::with(|_| {
-            if !self.is_enabled() {
+            if st.invalidated.load(Ordering::Relaxed) || !self.is_enabled() || bus_rst_pending() {
                 return false;
             }
-            let st = &IN_STATE[ep];
-            st.invalidated.store(false, Ordering::Relaxed);
+            ack_stale_end(regs, ep, Direction::In);
             st.ready.store(false, Ordering::Relaxed);
             st.armed.store(true, Ordering::Relaxed);
             regs::set_ep_t_len(regs, ep, buf.len() as u16);
@@ -209,29 +233,23 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endp
             return Err(EndpointError::Disabled);
         }
 
-        let res = poll_fn(|ctx| {
-            IN_STATE[ep].waker.register(ctx.waker());
+        // Cancelling from here leaves the packet armed (see the wait above).
+        poll_fn(|ctx| {
+            st.waker.register(ctx.waker());
 
+            // A reconfiguration or a bus reset since this write started wins over its end.
             critical_section::with(|_| {
-                if IN_STATE[ep].invalidated.load(Ordering::Relaxed) {
-                    // Disabled or enabled again since this write was armed.
+                if st.invalidated.load(Ordering::Relaxed) || !self.is_enabled() || bus_rst_pending() {
                     Poll::Ready(Err(EndpointError::Disabled))
-                } else if IN_STATE[ep].ready.load(Ordering::Acquire) {
-                    IN_STATE[ep].ready.store(false, Ordering::Relaxed);
+                } else if st.ready.load(Ordering::Acquire) {
+                    st.ready.store(false, Ordering::Relaxed);
                     Poll::Ready(Ok(()))
-                } else if !self.is_enabled() || bus_rst_pending() {
-                    Poll::Ready(Err(EndpointError::Disabled))
                 } else {
                     Poll::Pending
                 }
             })
         })
-        .await;
-
-        if res.is_ok() {
-            guard.completed = true;
-        }
-        res
+        .await
     }
 }
 
@@ -239,10 +257,7 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointOut for End
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
         let ep = self.info.addr.index();
         trace!("endpoint {} OUT", ep);
-        if !self.is_enabled() {
-            error!("OUT disabled EP");
-            return Err(EndpointError::Disabled);
-        }
+        // Before anything else: a packet kept for the next read stays.
         if buf.len() < usize::from(self.info.max_packet_size) {
             return Err(EndpointError::BufferOverflow);
         }
@@ -252,66 +267,67 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointOut for End
         if rx_addr == 0 {
             return Err(EndpointError::Disabled);
         }
+        let st = &OUT_STATE[ep];
 
-        let mut guard = RxDropGuard::<T> {
-            ep,
-            completed: false,
-            _phantom: PhantomData,
-        };
-        // The enabled check and the arming in one go: the bus task may reconfigure in between.
-        let armed = critical_section::with(|_| {
-            if !self.is_enabled() {
-                return false;
+        // The start and the decision in one go: a packet received for a read cancelled earlier is
+        // returned, a reception that read left armed is waited for, otherwise this read arms. From
+        // here on, a reconfiguration ends this read with `Disabled`.
+        let kept = critical_section::with(|_| {
+            if !self.is_enabled() || bus_rst_pending() {
+                return Err(EndpointError::Disabled);
             }
-            let st = &OUT_STATE[ep];
             st.invalidated.store(false, Ordering::Relaxed);
-            st.ready.store(false, Ordering::Relaxed);
-            st.armed.store(true, Ordering::Relaxed);
-            // Halted: the read waits for the halt to be cleared.
-            if !st.stalled.load(Ordering::Relaxed) {
-                regs::ep_rx_ctrl_set_res(regs, ep, EpRxResponse::ACK);
+            if st.ready.load(Ordering::Acquire) {
+                st.ready.store(false, Ordering::Relaxed);
+                return Ok(Some(st.len.load(Ordering::Relaxed) as usize));
             }
-            true
+            if !st.armed.load(Ordering::Relaxed) {
+                ack_stale_end(regs, ep, Direction::Out);
+                st.armed.store(true, Ordering::Relaxed);
+                // Halted: the read waits for the halt to be cleared.
+                if !st.stalled.load(Ordering::Relaxed) {
+                    regs::ep_rx_ctrl_set_res(regs, ep, EpRxResponse::ACK);
+                }
+            }
+            Ok(None)
         });
-        if !armed {
-            return Err(EndpointError::Disabled);
-        }
-
-        let res = poll_fn(|ctx| {
-            OUT_STATE[ep].waker.register(ctx.waker());
-
-            // Invalidation, completion and length together, so a reconfiguration cannot slip in.
-            let taken = critical_section::with(|_| {
-                if OUT_STATE[ep].invalidated.load(Ordering::Relaxed) {
-                    // Disabled or enabled again since this read was armed.
-                    Some(Err(EndpointError::Disabled))
-                } else if OUT_STATE[ep].ready.load(Ordering::Acquire) {
-                    OUT_STATE[ep].ready.store(false, Ordering::Relaxed);
-                    Some(Ok(OUT_STATE[ep].len.load(Ordering::Relaxed) as usize))
-                } else if !self.is_enabled() || bus_rst_pending() {
-                    Some(Err(EndpointError::Disabled))
-                } else {
-                    None
-                }
-            });
-            match taken {
-                None => Poll::Pending,
-                Some(Err(e)) => Poll::Ready(Err(e)),
-                Some(Ok(len)) if len > usize::from(EP_MAX_PACKET_SIZE) || len > buf.len() => {
-                    Poll::Ready(Err(EndpointError::BufferOverflow))
-                }
-                Some(Ok(len)) => {
-                    unsafe { dma_read_volatile(rx_addr, &mut buf[..len]) };
-                    Poll::Ready(Ok(len))
-                }
+        let kept = match kept {
+            Ok(kept) => kept,
+            Err(e) => {
+                error!("OUT disabled EP");
+                return Err(e);
             }
-        })
-        .await;
+        };
 
-        if res.is_ok() {
-            guard.completed = true;
+        // Cancelling from here leaves the reception armed: a packet the board acknowledges goes to
+        // the next read.
+        let len = match kept {
+            Some(len) => len,
+            None => {
+                poll_fn(|ctx| {
+                    st.waker.register(ctx.waker());
+
+                    // Invalidation, completion and length together, so a reconfiguration cannot slip in.
+                    // A reconfiguration or a bus reset since this read started wins over its end.
+                    critical_section::with(|_| {
+                        if st.invalidated.load(Ordering::Relaxed) || !self.is_enabled() || bus_rst_pending() {
+                            Poll::Ready(Err(EndpointError::Disabled))
+                        } else if st.ready.load(Ordering::Acquire) {
+                            st.ready.store(false, Ordering::Relaxed);
+                            Poll::Ready(Ok(st.len.load(Ordering::Relaxed) as usize))
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                })
+                .await?
+            }
+        };
+        if len > usize::from(EP_MAX_PACKET_SIZE) || len > buf.len() {
+            return Err(EndpointError::BufferOverflow);
         }
-        res
+        unsafe { dma_read_volatile(rx_addr, &mut buf[..len]) };
+        Ok(len)
     }
 }
 

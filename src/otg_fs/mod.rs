@@ -83,13 +83,15 @@ pub(crate) struct EpDirState {
     pub(crate) len: AtomicU16,
     /// The host or the application halted the endpoint: it answers STALL.
     pub(crate) stalled: AtomicBool,
-    /// A `read` or `write` waits on the endpoint: clearing a halt answers ACK again.
+    /// A packet is armed in hardware (ACK, or STALL while halted): by a `read` or `write`, which may
+    /// have been cancelled since (a cancelled transfer leaves its packet armed). Clearing a halt
+    /// answers ACK again. Only a transaction's end or `reset()` clears it.
     pub(crate) armed: AtomicBool,
     /// A halt was cleared while a completed transaction still waited for the interrupt: that
     /// interrupt sets DATA0 instead of advancing the toggle (USB 2.0, 9.4.5).
     pub(crate) tog_reset: AtomicBool,
-    /// Set by every `endpoint_set_enabled`, cleared when a transfer arms: a transfer armed before
-    /// ends with `Disabled`, even when the endpoint is enabled again at once (same
+    /// Set by every `endpoint_set_enabled`, cleared when a transfer starts: a transfer started
+    /// before ends with `Disabled`, even when the endpoint is enabled again at once (same
     /// SET_CONFIGURATION or SET_INTERFACE).
     pub(crate) invalidated: AtomicBool,
 }
@@ -166,6 +168,20 @@ fn transaction_pending(regs: regs::Regs, ep: usize, dir: Direction) -> bool {
         }
 }
 
+/// A completed transaction of `ep`/`dir` still waiting for the interrupt while the direction is
+/// not armed belongs to an arming that `reset()` has cleared since: acknowledge it without
+/// touching the toggle, the response or `ready`. Inside a critical section.
+pub(crate) fn ack_stale_end(regs: regs::Regs, ep: usize, dir: Direction) {
+    if transaction_pending(regs, ep, dir) {
+        regs::clear_transfer(regs);
+        let st = match dir {
+            Direction::In => &IN_STATE[ep],
+            Direction::Out => &OUT_STATE[ep],
+        };
+        st.tog_reset.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Halt (`stalled`) or clear the halt of a bulk or interrupt endpoint. Clearing restarts the
 /// toggle at DATA0, halted or not (USB 2.0, 9.4.5), and answers ACK again if a transfer waits.
 /// A halt does not touch the transfer itself: an IN packet armed before keeps its length and data
@@ -174,8 +190,8 @@ fn transaction_pending(regs: regs::Regs, ep: usize, dir: Direction) -> bool {
 /// answering NAK.
 ///
 /// A transaction that completed before the clear is accounted for by `transaction_pending`; one
-/// still on the wire when the clear runs is not, which needs the host to move data on the
-/// endpoint while it clears that endpoint's halt.
+/// still on the wire when the clear runs is not. That needs data moving on the endpoint while its
+/// halt is cleared: by the host, or by the application calling `Endpoint::set_stall(false)`.
 pub(crate) fn set_endpoint_stalled<T: Instance>(ep_addr: EndpointAddress, stalled: bool) {
     let ep = ep_addr.index();
     if ep == 0 || ep >= MAX_NR_EP {
@@ -331,6 +347,117 @@ impl Default for Config {
     }
 }
 
+/// What `on_interrupt` does once out of the critical section of `on_transfer`.
+enum AfterTransfer {
+    Nothing,
+    Wake(&'static AtomicWaker),
+    /// A transaction on an endpoint number the driver does not serve: endpoint, token bits.
+    Unexpected(u8, u8),
+}
+
+/// One transaction's end, in a critical section: fresh `UIF_TRANSFER`, `INT_ST` and `RX_LEN`.
+/// On endpoints 1 to 7 an end counts only while the direction is armed; otherwise its arming was
+/// cleared by `reset()` since, and the end is only acknowledged.
+fn on_transfer(regs: regs::Regs) -> AfterTransfer {
+    use AfterTransfer::{Nothing, Unexpected, Wake};
+    if !regs::int_fg(regs).transfer {
+        return Nothing;
+    }
+    let status = regs::int_st(regs);
+    let token = status.token;
+    match token {
+        UsbToken::SETUP => {
+            // Disarm EP0 both ways, snapshot the 8-byte SETUP packet, and
+            // release `UIF_TRANSFER` immediately so `INT_BUSY` never wedges.
+            regs::ep_tx_ctrl_write(regs, 0, false, EpTxResponse::NAK);
+            regs::ep_rx_ctrl_write(regs, 0, false, EpRxResponse::NAK);
+            IN_STATE[0].reset();
+            OUT_STATE[0].reset();
+
+            let ep0_addr = EP_BUF_ADDR[0].load(Ordering::Acquire);
+            if ep0_addr != 0 {
+                fence(Ordering::Acquire);
+                let p = ep0_addr as *const u32;
+                // SAFETY: EP0's DMA buffer, 64 bytes, set up in `start`.
+                unsafe {
+                    SETUP_WORDS[0].store(core::ptr::read_volatile(p), Ordering::Relaxed);
+                    SETUP_WORDS[1].store(core::ptr::read_volatile(p.add(1)), Ordering::Relaxed);
+                }
+                SETUP_PENDING.store(true, Ordering::Release);
+            }
+            regs::clear_transfer(regs);
+            Wake(&EP0_WAKER)
+        }
+        UsbToken::IN => {
+            let ep = status.ep as usize;
+            if ep == 0 {
+                regs::ep_tx_ctrl_set_res(regs, 0, EpTxResponse::NAK);
+                IN_STATE[0].ready.store(true, Ordering::Release);
+                regs::clear_transfer(regs);
+                Wake(&EP0_WAKER)
+            } else if ep < MAX_NR_EP {
+                let st = &IN_STATE[ep];
+                if st.armed.load(Ordering::Relaxed) {
+                    in_done(regs, ep);
+                    st.ready.store(true, Ordering::Release);
+                    regs::clear_transfer(regs);
+                    Wake(&st.waker)
+                } else {
+                    st.tog_reset.store(false, Ordering::Relaxed);
+                    regs::clear_transfer(regs);
+                    Nothing
+                }
+            } else {
+                regs::clear_transfer(regs);
+                Unexpected(ep as u8, token.to_bits())
+            }
+        }
+        UsbToken::OUT => {
+            let ep = status.ep as usize;
+            if ep == 0 {
+                if status.tog_ok {
+                    let len = regs::rx_len(regs);
+                    regs::ep_rx_ctrl_set_res(regs, 0, EpRxResponse::NAK);
+                    OUT_STATE[0].len.store(len, Ordering::Relaxed);
+                    OUT_STATE[0].ready.store(true, Ordering::Release);
+                    regs::clear_transfer(regs);
+                    Wake(&EP0_WAKER)
+                } else {
+                    // Retransmitted OUT packet: leave EP0 RX armed for the matching toggle.
+                    regs::clear_transfer(regs);
+                    Nothing
+                }
+            } else if ep < MAX_NR_EP {
+                let st = &OUT_STATE[ep];
+                if !status.tog_ok {
+                    // Retransmitted OUT packet: leave endpoint armed.
+                    regs::clear_transfer(regs);
+                    Nothing
+                } else if st.armed.load(Ordering::Relaxed) {
+                    let len = regs::rx_len(regs);
+                    out_done(regs, ep);
+                    st.len.store(len, Ordering::Relaxed);
+                    st.ready.store(true, Ordering::Release);
+                    regs::clear_transfer(regs);
+                    Wake(&st.waker)
+                } else {
+                    st.tog_reset.store(false, Ordering::Relaxed);
+                    regs::clear_transfer(regs);
+                    Nothing
+                }
+            } else {
+                regs::clear_transfer(regs);
+                Unexpected(ep as u8, token.to_bits())
+            }
+        }
+        // X0 names bit 0 of the token field `SOF`, not `RSVD`.
+        _ => {
+            regs::clear_transfer(regs);
+            Nothing
+        }
+    }
+}
+
 pub struct InterruptHandler<T: Instance> {
     _phantom: PhantomData<T>,
 }
@@ -364,87 +491,14 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
         }
 
         if int_fg.transfer {
-            let status = regs::int_st(regs);
-            let token = status.token;
-
-            match token {
-                UsbToken::SETUP => {
-                    // Disarm EP0 both ways, snapshot the 8-byte SETUP packet, and
-                    // release `UIF_TRANSFER` immediately so `INT_BUSY` never wedges.
-                    regs::ep_tx_ctrl_write(regs, 0, false, EpTxResponse::NAK);
-                    regs::ep_rx_ctrl_write(regs, 0, false, EpRxResponse::NAK);
-                    IN_STATE[0].reset();
-                    OUT_STATE[0].reset();
-
-                    let ep0_addr = EP_BUF_ADDR[0].load(Ordering::Acquire);
-                    if ep0_addr != 0 {
-                        fence(Ordering::Acquire);
-                        let p = ep0_addr as *const u32;
-                        SETUP_WORDS[0].store(core::ptr::read_volatile(p), Ordering::Relaxed);
-                        SETUP_WORDS[1].store(core::ptr::read_volatile(p.add(1)), Ordering::Relaxed);
-                        SETUP_PENDING.store(true, Ordering::Release);
-                    }
-                    regs::clear_transfer(regs);
-                    EP0_WAKER.wake();
+            // Read again under the critical section: a context that preempts this handler may have
+            // acknowledged a stale end meanwhile (`ack_stale_end`), and only one may consume it.
+            match critical_section::with(|_| on_transfer(regs)) {
+                AfterTransfer::Wake(waker) => waker.wake(),
+                AfterTransfer::Unexpected(ep, token) => {
+                    error!("[USBFS] Unexpected EP: {} got token: {:#x}", ep, token);
                 }
-                UsbToken::IN => {
-                    let ep = status.ep as usize;
-                    if ep == 0 {
-                        regs::ep_tx_ctrl_set_res(regs, 0, EpTxResponse::NAK);
-                        IN_STATE[0].ready.store(true, Ordering::Release);
-                        regs::clear_transfer(regs);
-                        EP0_WAKER.wake();
-                    } else if ep < MAX_NR_EP {
-                        // With `clear_transfer`, in one go: a halt cleared from a context that
-                        // preempts this handler must not see this transaction still pending.
-                        critical_section::with(|_| {
-                            in_done(regs, ep);
-                            IN_STATE[ep].ready.store(true, Ordering::Release);
-                            regs::clear_transfer(regs);
-                        });
-                        IN_STATE[ep].waker.wake();
-                    } else {
-                        error!("[USBFS] Unexpected EP: {} got token: {:#x}", ep, token.to_bits());
-                        regs::clear_transfer(regs);
-                    }
-                }
-                UsbToken::OUT => {
-                    let ep = status.ep as usize;
-                    if ep == 0 {
-                        if status.tog_ok {
-                            let len = regs::rx_len(regs);
-                            regs::ep_rx_ctrl_set_res(regs, 0, EpRxResponse::NAK);
-                            OUT_STATE[0].len.store(len, Ordering::Relaxed);
-                            OUT_STATE[0].ready.store(true, Ordering::Release);
-                            regs::clear_transfer(regs);
-                            EP0_WAKER.wake();
-                        } else {
-                            // Retransmitted OUT packet: leave EP0 RX armed for the matching toggle.
-                            regs::clear_transfer(regs);
-                        }
-                    } else if ep < MAX_NR_EP {
-                        if status.tog_ok {
-                            let len = regs::rx_len(regs);
-                            critical_section::with(|_| {
-                                out_done(regs, ep);
-                                OUT_STATE[ep].len.store(len, Ordering::Relaxed);
-                                OUT_STATE[ep].ready.store(true, Ordering::Release);
-                                regs::clear_transfer(regs);
-                            });
-                            OUT_STATE[ep].waker.wake();
-                        } else {
-                            // Retransmitted OUT packet: leave endpoint armed.
-                            regs::clear_transfer(regs);
-                        }
-                    } else {
-                        error!("[USBFS] Unexpected EP: {} got token: {:#x}", ep, token.to_bits());
-                        regs::clear_transfer(regs);
-                    }
-                }
-                // X0 names bit 0 of the token field `SOF`, not `RSVD`.
-                _ => {
-                    regs::clear_transfer(regs);
-                }
+                AfterTransfer::Nothing => {}
             }
         }
 
@@ -951,6 +1005,7 @@ where
                 IN_STATE[ep].reset();
                 IN_STATE[ep].invalidated.store(true, Ordering::Relaxed);
                 regs::ep_tx_ctrl_write(regs, ep, false, EpTxResponse::NAK);
+                ack_stale_end(regs, ep, Direction::In);
                 regs::ep_set_enabled(regs, ep, Direction::In, enabled);
                 if ep_is_bidir(ep) {
                     if enabled {
@@ -968,6 +1023,7 @@ where
                 OUT_STATE[ep].invalidated.store(true, Ordering::Relaxed);
                 endpoint::set_out_logically_enabled(ep, enabled);
                 regs::ep_rx_ctrl_write(regs, ep, false, EpRxResponse::NAK);
+                ack_stale_end(regs, ep, Direction::Out);
                 let rx_hw_en = if !enabled && ep_is_bidir(ep) && regs::ep_is_enabled(regs, ep, Direction::In) {
                     true
                 } else {
