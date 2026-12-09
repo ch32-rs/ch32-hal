@@ -18,7 +18,11 @@ pub struct Endpoint<'d, T: Instance, D: Dir, const SIZE: usize> {
 impl<'d, T: Instance, D: Dir, const SIZE: usize> Endpoint<'d, T, D, SIZE> {
     pub(crate) fn new(info: EndpointInfo, data: EndpointData<'d, SIZE>) -> Self {
         let index = info.addr.index();
-        T::dregs().ep_max_len(index).write(|v| v.set_len(info.max_packet_size));
+        // UEPn_MAX_LEN is the most endpoint n receives: an IN endpoint's size must not replace the
+        // OUT endpoint's of the same number
+        if info.addr.direction() == Direction::Out {
+            T::dregs().ep_max_len(index).write(|v| v.set_len(info.max_packet_size));
+        }
         if info.ep_type != EndpointType::Control {
             match info.addr.direction() {
                 Direction::Out => {
