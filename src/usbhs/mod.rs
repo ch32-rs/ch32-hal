@@ -11,7 +11,11 @@
 //! - OUT: a ring of [`ISO_OUT_SLOTS`] packet buffers. The interrupt points the endpoint's
 //!   DMA at the next free slot after each packet; `read` drains the ring, or
 //!   [`iso_out_take`] in place. A full ring drops the newest packet, and zero-length
-//!   packets are not delivered (arrivals are detected by a marker in the slot).
+//!   packets are not delivered (arrivals are detected by a marker in the slot). A packet's
+//!   length comes from the marker, and from `RX_LEN` where the marker can't tell (the
+//!   packet's last bytes equal to its own). `RX_LEN` holds a length only until the interrupt
+//!   releases its flag or the next IN transaction ends: an interrupt later than that leaves
+//!   such a packet short of those bytes.
 //! - IN: a ring of [`ISO_IN_SLOTS`] packets. After each IN transaction the interrupt
 //!   loads the next queued packet, or a zero-length one when none is queued. `write`
 //!   waits for a free slot, so a writer keeps the ring full and stays at most
@@ -458,8 +462,9 @@ fn toggled(r: crate::pac::usbhs::Usb, d: crate::pac::usbhs::Usbd, ep: usize, dir
 /// Isochronous OUT arrivals, by the slot's first word: the endpoint's slot gets `ISO_OUT_MARK`
 /// when it's armed, so a packet in it shows whatever INT_ST shows -- with the flag one bit, a
 /// late entry may stand for an OUT and show the transaction after it. (a packet that starts
-/// with the mark is lost; zero-length ones aren't seen.) Interrupt only.
-fn iso_out_check(r: crate::pac::usbhs::Usb, d: crate::pac::usbhs::Usbd, entry: Option<(usize, u16)>) {
+/// with the mark is lost; zero-length ones aren't seen.) `rx`: RX_LEN as the entry read it,
+/// and the endpoints (a bit each) whose packet it may be. Interrupt only.
+fn iso_out_check(r: crate::pac::usbhs::Usb, d: crate::pac::usbhs::Usbd, entry: Option<(usize, u16)>, rx: (u16, u16)) {
     // a disabled endpoint's slot still holds its last packet: it is not an arrival
     let mut eps = out_enabled(d, ISO_OUT_EPS.load(Ordering::Relaxed));
     while eps != 0 {
@@ -473,8 +478,12 @@ fn iso_out_check(r: crate::pac::usbhs::Usb, d: crate::pac::usbhs::Usbd, entry: O
         }
         let max = s.max_len.load(Ordering::Relaxed) as usize;
         let len = match entry {
-            // RX_LEN as this packet's entry read it (releasing the flag clears it)
-            Some((e, len)) if e == ep => len,
+            // RX_LEN as this packet's entry read it (releasing the flag clears it); 0 with a
+            // packet in the slot: a zero-length one came after it, the slot shows this one
+            Some((e, len)) if e == ep => match len {
+                0 => marked_len(slot, max, 0) as u16,
+                _ => len,
+            },
             _ => {
                 // read after the slot: while its OUT is the last token, the packet may still be
                 // arriving (or its DMA finishing), and its own entry follows
@@ -482,7 +491,8 @@ fn iso_out_check(r: crate::pac::usbhs::Usb, d: crate::pac::usbhs::Usbd, entry: O
                 if st.token() == UsbToken::OUT && st.endp() as usize == ep {
                     continue;
                 }
-                marked_len(slot, max) as u16
+                let hint = if rx.1 & 1 << ep != 0 { rx.0 } else { 0 };
+                marked_len(slot, max, hint) as u16
             }
         };
         let n = s.slots.load(Ordering::Relaxed);
@@ -505,8 +515,10 @@ fn iso_out_check(r: crate::pac::usbhs::Usb, d: crate::pac::usbhs::Usbd, entry: O
 }
 
 /// The length of a packet in a slot filled with `ISO_OUT_MARK` before it: up to its last
-/// byte that differs from the pattern.
-fn marked_len(slot: u32, max: usize) -> usize {
+/// byte that differs from the pattern -- or `hint` (RX_LEN), if it is longer only by bytes
+/// equal to the pattern's, at most 3 into the first whole word of marks: the slot can't tell
+/// how many of those are the packet's.
+fn marked_len(slot: u32, max: usize, hint: u16) -> usize {
     let mark = ISO_OUT_MARK.to_le_bytes();
     let words = slot as *const u32;
     // SAFETY: the slot holds `max` bytes, rounded up to words when marked
@@ -531,7 +543,12 @@ fn marked_len(slot: u32, max: usize) -> usize {
     while last[b - 1] == mark[b - 1] {
         b -= 1;
     }
-    ((w - 1) * 4 + b).min(max)
+    let shortest = ((w - 1) * 4 + b).min(max);
+    if (shortest..=(w * 4 + 3).min(max)).contains(&(hint as usize)) {
+        hint as usize
+    } else {
+        shortest
+    }
 }
 
 /// Point isochronous OUT endpoint `ep` at the slot at `addr`, marked empty: its bytes up to
@@ -653,6 +670,23 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
             let mut busy = !r.mis_st().read().sie_free();
             let mut st = r.int_st().read();
             let mut len = r.rx_len().read();
+            // RX_LEN holds the last packet received until the release clears it or the next IN
+            // ends: an iso OUT found by its marks takes it where they can't tell. read after
+            // INT_ST, it is the shown iso OUT's, or after an IN the iso OUT endpoint's if there
+            // is only one; not after a bulk / interrupt OUT, nor with a SETUP: theirs
+            let setup = r.int_fg().read().setup_act();
+            let rx = (
+                len,
+                match st.token() {
+                    _ if setup => 0,
+                    UsbToken::OUT if OUT_STATE[st.endp() as usize].iso.load(Ordering::Relaxed) => 1 << st.endp(),
+                    UsbToken::IN => match out_enabled(d, ISO_OUT_EPS.load(Ordering::Relaxed)) {
+                        eps if eps.count_ones() == 1 => eps,
+                        _ => 0,
+                    },
+                    _ => 0,
+                },
+            );
             if !busy || (st.token() != UsbToken::SOF && st.endp() != 0) {
                 nak_non_iso(d, st);
             }
@@ -782,11 +816,12 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
                     UsbToken::SETUP => {}
                 }
             }
-            let entry = (!busy && rx_len_ok && token == UsbToken::OUT && iso && st.tog_ok()).then_some((ep, len));
+            let entry =
+                (!busy && rx_len_ok && !setup && token == UsbToken::OUT && iso && st.tog_ok()).then_some((ep, len));
             // an OUT completes too early in its microframe to merge into the next SOF's entry,
             // and a busy entry takes its own OUT above
             if token != UsbToken::SOF {
-                iso_out_check(r, d, entry);
+                iso_out_check(r, d, entry, rx);
             }
             if ep == 0 {
                 ep0_moved_on(d, token);
