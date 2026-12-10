@@ -2,9 +2,11 @@ use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::task::Poll;
 
-use embassy_usb_driver::{EndpointError, EndpointInfo, Unsupported};
+use embassy_usb_driver::{EndpointError, EndpointInfo, EndpointType};
 
-use super::{is_endpoint_stalled, set_endpoint_stalled, slot, Instance, Registers, ACK, NAK, PRESERVE_FLAGS};
+use super::{
+    is_endpoint_enabled, is_endpoint_stalled, set_endpoint_stalled, slot, Instance, Registers, ACK, NAK, PRESERVE_FLAGS,
+};
 
 pub struct Endpoint<'d, T: Instance, const IN: bool> {
     info: EndpointInfo,
@@ -21,8 +23,8 @@ impl<'d, T: Instance, const IN: bool> Endpoint<'d, T, IN> {
 }
 
 impl<T: Instance, const IN: bool> embassy_usb_driver::Endpoint for Endpoint<'_, T, IN> {
-    fn info(&self) -> &EndpointInfo {
-        &self.info
+    fn info(&self) -> EndpointInfo {
+        self.info
     }
 
     async fn wait_enabled(&mut self) {
@@ -41,28 +43,62 @@ impl<T: Instance, const IN: bool> embassy_usb_driver::Endpoint for Endpoint<'_, 
         .await
     }
 
-    fn set_stall(&mut self, stalled: bool) -> Result<(), Unsupported> {
+    async fn set_stalled(&mut self, stalled: bool) {
         set_endpoint_stalled::<T>(self.info.addr, stalled);
-        Ok(())
     }
 
-    fn is_stalled(&self) -> Result<bool, Unsupported> {
-        Ok(is_endpoint_stalled::<T>(self.info.addr))
+    fn is_stalled(&self) -> bool {
+        is_endpoint_stalled::<T>(self.info.addr)
+    }
+
+    fn is_enabled(&self) -> bool {
+        is_endpoint_enabled::<T>(self.info.addr)
     }
 }
 
 impl<T: Instance> embassy_usb_driver::EndpointOut for Endpoint<'_, T, false> {
-    async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, EndpointError> {
-        read_packet::<T>(self.info.addr.index(), buffer, None).await
+    async fn read_transfer(&mut self, buffer: &mut [u8]) -> Result<usize, EndpointError> {
+        let index = self.info.addr.index();
+        if self.info.ep_type == EndpointType::Isochronous {
+            // One packet per service interval, never merged with the next one.
+            return read_packet::<T>(index, buffer, None).await;
+        }
+
+        let max_packet_size = usize::from(self.info.max_packet_size);
+        let mut total = 0;
+        loop {
+            let chunk_len = (buffer.len() - total).min(max_packet_size);
+            let n = read_packet::<T>(index, &mut buffer[total..total + chunk_len], None).await?;
+            total += n;
+            if n < max_packet_size || total == buffer.len() {
+                break;
+            }
+        }
+        Ok(total)
     }
 }
 
 impl<T: Instance> embassy_usb_driver::EndpointIn for Endpoint<'_, T, true> {
-    async fn write(&mut self, buffer: &[u8]) -> Result<(), EndpointError> {
-        if buffer.len() > usize::from(self.info.max_packet_size) {
-            return Err(EndpointError::BufferOverflow);
+    async fn write_transfer(&mut self, buffer: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
+        let index = self.info.addr.index();
+        let max_packet_size = usize::from(self.info.max_packet_size);
+        if self.info.ep_type == EndpointType::Isochronous {
+            // One packet per service interval, which `buffer` must fit in. `needs_zlp` doesn't apply.
+            if buffer.len() > max_packet_size {
+                return Err(EndpointError::BufferOverflow);
+            }
+            return write_packet::<T>(index, buffer, None).await;
         }
-        write_packet::<T>(self.info.addr.index(), buffer, None).await
+        if buffer.is_empty() {
+            return write_packet::<T>(index, &[], None).await;
+        }
+        for chunk in buffer.chunks(max_packet_size) {
+            write_packet::<T>(index, chunk, None).await?;
+        }
+        if needs_zlp && buffer.len() % max_packet_size == 0 {
+            write_packet::<T>(index, &[], None).await?;
+        }
+        Ok(())
     }
 }
 
@@ -77,6 +113,10 @@ pub(super) async fn read_packet<T: Instance>(
         T::state().inner.lock(|inner| {
             let mut inner = inner.borrow_mut();
             if !inner.powered {
+                return Poll::Ready(Err(EndpointError::Disabled));
+            }
+            // a suspend ends a control transfer too
+            if expected_generation.is_some() && inner.suspended {
                 return Poll::Ready(Err(EndpointError::Disabled));
             }
             let endpoint = &mut inner.endpoints[slot(index, false)];
@@ -133,6 +173,9 @@ pub(super) async fn write_packet<T: Instance>(
         T::state().inner.lock(|inner| {
             let mut inner = inner.borrow_mut();
             if !inner.powered {
+                return Poll::Ready(Err(EndpointError::Disabled));
+            }
+            if expected_generation.is_some() && inner.suspended {
                 return Poll::Ready(Err(EndpointError::Disabled));
             }
             let endpoint = &mut inner.endpoints[slot(index, true)];
