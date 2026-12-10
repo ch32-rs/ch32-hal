@@ -30,6 +30,7 @@ pub enum Error {
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(u8)]
+#[allow(non_camel_case_types)]
 pub enum TriggerSel {
     TIM6_TRGO = 0,
     TIM8_TRGO = 1,

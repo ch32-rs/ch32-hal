@@ -615,6 +615,7 @@ pub(crate) trait SealedPin {
     }
 
     #[inline]
+    #[allow(dead_code)]
     fn set_as_input(&self, pull: Pull) {
         self.set_mode_cnf(vals::Mode::INPUT, pull.into());
         self.set_pull(pull);
@@ -633,6 +634,7 @@ pub(crate) trait SealedPin {
 
     /// Only one type, alternate function + push pull
     #[inline]
+    #[allow(dead_code)]
     fn set_as_af_output(&self, af_type: AFType, speed: Speed) {
         self.set_mode_cnf(speed.into(), af_type.into());
     }

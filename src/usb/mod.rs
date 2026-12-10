@@ -120,12 +120,6 @@ pub type EndpointData32<'d> = EndpointData<'d, 32>;
 pub type EndpointData64<'d> = EndpointData<'d, 64>;
 pub type EndpointData512<'d> = EndpointData<'d, 512>;
 
-pub type EndpointBufferAllocator8<'d, const NR_EP: usize> = EndpointBufferAllocator<'d, NR_EP, 8>;
-pub type EndpointBufferAllocator16<'d, const NR_EP: usize> = EndpointBufferAllocator<'d, NR_EP, 16>;
-pub type EndpointBufferAllocator32<'d, const NR_EP: usize> = EndpointBufferAllocator<'d, NR_EP, 32>;
-pub type EndpointBufferAllocator64<'d, const NR_EP: usize> = EndpointBufferAllocator<'d, NR_EP, 64>;
-pub type EndpointBufferAllocator512<'d, const NR_EP: usize> = EndpointBufferAllocator<'d, NR_EP, 512>;
-
 /// USB Direction Trait
 pub trait Dir {}
 

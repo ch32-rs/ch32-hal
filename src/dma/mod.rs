@@ -62,6 +62,7 @@ pub type Request = u8;
 /// channel that cannot carry it. It only exists as a bound: the mux slot is
 /// derived from the channel's controller and number, not from the type.
 #[cfg(ch32h4)]
+#[allow(private_bounds)]
 pub trait MuxChannel: SealedMuxChannel {}
 
 #[cfg(ch32h4)]
