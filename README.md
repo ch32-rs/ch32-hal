@@ -71,8 +71,10 @@ For a full list of chip capabilities and peripherals, check the [ch32-data](http
   brings the link up. USB PD is compiled out because the H4 register layout
   differs. I2C is flagged `version: v3` in the H4 metadata, so the V3 driver
   applies as-is. DMA is not in the table; the H4 DMAMUX is driven from
-  request numbers in metadata. The H4 Embassy time driver is
-  `time_driver_systick_h4`, so no `time-driver-timN` feature is needed.
+  request numbers in metadata. On the V3F, the H4 Embassy time driver is
+  `time_driver_systick_h4`, so no `time-driver-timN` feature is needed. The
+  V5F cannot take the SysTick interrupt and needs a `time-driver-timN`
+  feature with `embassy`.
 - N/A: Not available
 
 **V00X** covers CH32V002 / CH32V004 / CH32V005 / CH32V006 / CH32V007 and CH32M007.

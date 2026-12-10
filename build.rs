@@ -49,8 +49,9 @@ fn main() {
     // cannot own the SysTick time driver: its counter interrupts through
     // vector 13, which `qingke-rt` does not expose. The feature is named like
     // `ch32h417qeu6-v5f`, so the env key carries the chip name, not `V5F`.
+    // Cargo spells `-` as `_` in feature variables.
     println!("cargo:rustc-check-cfg=cfg(qingke_v5f)");
-    if chip_name.ends_with("-v5f") {
+    if chip_name.ends_with("_v5f") {
         println!("cargo:rustc-cfg=qingke_v5f");
     }
 
@@ -241,6 +242,11 @@ fn main() {
 
     if chip_family == "ch32v4" && !time_driver_singleton.is_empty() {
         panic!("CH32V4x7 TIM time drivers are not supported yet; use the default SysTick driver");
+    }
+
+    let embassy = env::var_os("CARGO_FEATURE_EMBASSY").is_some();
+    if chip_name.ends_with("_v5f") && embassy && time_driver_singleton.is_empty() {
+        panic!("a CH32H4 V5F image cannot use the SysTick time driver; enable a time-driver-timN feature");
     }
 
     if !time_driver_singleton.is_empty() {
