@@ -1,14 +1,14 @@
 use core::marker::PhantomData;
 use core::sync::atomic::{fence, AtomicBool, Ordering};
-use core::task::Poll;
+use core::task::{Context, Poll};
 
-use embassy_usb_driver::{Direction, EndpointError, EndpointInfo, EndpointType, Unsupported};
+use embassy_usb_driver::{Direction, EndpointAddress, EndpointDisabledError, EndpointError, EndpointInfo, EndpointType};
 use futures::future::poll_fn;
 
 use super::regs::{self, EpRxResponse, EpTxResponse};
 use super::{
-    ack_stale_end, bus_rst_pending, ep_buf_addr, ep_is_bidir, is_endpoint_stalled, set_endpoint_stalled, setup_pending,
-    take_setup, Instance, EP0_WAKER, EP_MAX_PACKET_SIZE, IN_STATE, OUT_STATE,
+    ack_stale_end, bus_rst_pending, control_aborted, ep_buf_addr, ep_is_bidir, is_endpoint_stalled,
+    set_endpoint_stalled, take_setup, Instance, EP0_WAKER, EP_MAX_PACKET_SIZE, IN_STATE, OUT_STATE,
 };
 use crate::usb::{Dir, EndpointDataBuffer, In, Out};
 
@@ -20,6 +20,20 @@ pub(crate) fn set_out_logically_enabled(ep: usize, enabled: bool) {
 
 pub(crate) fn is_out_logically_enabled(ep: usize) -> bool {
     OUT_LOGICALLY_ENABLED[ep].load(Ordering::Acquire)
+}
+
+pub(crate) fn is_endpoint_enabled<T: Instance>(addr: EndpointAddress) -> bool {
+    let ep = addr.index();
+    match addr.direction() {
+        Direction::In => regs::ep_is_enabled(T::regs(), ep, Direction::In),
+        Direction::Out => {
+            if ep_is_bidir(ep) {
+                OUT_LOGICALLY_ENABLED[ep].load(Ordering::Acquire)
+            } else {
+                regs::ep_is_enabled(T::regs(), ep, Direction::Out)
+            }
+        }
+    }
 }
 
 #[inline]
@@ -111,7 +125,7 @@ impl<'d, T: Instance, D: Dir, const SIZE: usize> Endpoint<'d, T, D, SIZE> {
         };
         poll_fn(|ctx| {
             waker.register(ctx.waker());
-            if self.is_enabled() {
+            if self.enabled() {
                 Poll::Ready(())
             } else {
                 Poll::Pending
@@ -121,62 +135,53 @@ impl<'d, T: Instance, D: Dir, const SIZE: usize> Endpoint<'d, T, D, SIZE> {
         trace!("endpoint {} enabled", ep);
     }
 
-    fn is_enabled(&self) -> bool {
-        let ep = self.info.addr.index();
-        match self.info.addr.direction() {
-            Direction::In => regs::ep_is_enabled(T::regs(), ep, Direction::In),
-            Direction::Out => {
-                if ep_is_bidir(ep) {
-                    OUT_LOGICALLY_ENABLED[ep].load(Ordering::Acquire)
-                } else {
-                    regs::ep_is_enabled(T::regs(), ep, Direction::Out)
-                }
-            }
-        }
+    fn enabled(&self) -> bool {
+        is_endpoint_enabled::<T>(self.info.addr)
     }
 }
 
 impl<'d, T: Instance, D: Dir, const SIZE: usize> embassy_usb_driver::Endpoint for Endpoint<'d, T, D, SIZE> {
-    fn info(&self) -> &EndpointInfo {
-        &self.info
+    fn info(&self) -> EndpointInfo {
+        self.info
     }
 
     async fn wait_enabled(&mut self) {
         self.wait_enabled_internal().await
     }
 
-    fn set_stall(&mut self, stalled: bool) -> Result<(), Unsupported> {
-        // Control endpoints have no halt feature (USB 2.0, 9.4.5): ignored, as the trait allows.
+    async fn set_stalled(&mut self, stalled: bool) {
+        // Control endpoints have no halt feature (USB 2.0, 9.4.5): ignored.
         if self.info.ep_type != EndpointType::Control {
             set_endpoint_stalled::<T>(self.info.addr, stalled);
         }
-        Ok(())
     }
 
-    fn is_stalled(&self) -> Result<bool, Unsupported> {
-        Ok(self.info.ep_type != EndpointType::Control && is_endpoint_stalled(self.info.addr))
+    fn is_stalled(&self) -> bool {
+        self.info.ep_type != EndpointType::Control && is_endpoint_stalled(self.info.addr)
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled()
     }
 }
 
-impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endpoint<'d, T, In, SIZE> {
-    async fn write(&mut self, buf: &[u8]) -> Result<(), EndpointError> {
+impl<'d, T: Instance, const SIZE: usize> Endpoint<'d, T, In, SIZE> {
+    /// Sends one packet of at most `max_packet_size` bytes.
+    async fn write_packet(&mut self, buf: &[u8]) -> Result<(), EndpointDisabledError> {
         let ep = self.info.addr.index();
         trace!("endpoint {} IN", ep);
-        if buf.len() > usize::from(self.info.max_packet_size) {
-            return Err(EndpointError::BufferOverflow);
-        }
 
         let regs = T::regs();
         let base = ep_buf_addr(ep);
         if base == 0 {
-            return Err(EndpointError::Disabled);
+            return Err(EndpointDisabledError);
         }
         let st = &IN_STATE[ep];
 
         // The enabled check and the start in one go: from here on, a reconfiguration ends this
         // write with `Disabled`.
         let started = critical_section::with(|_| {
-            if !self.is_enabled() || bus_rst_pending() {
+            if !self.enabled() || bus_rst_pending() {
                 return false;
             }
             st.invalidated.store(false, Ordering::Relaxed);
@@ -184,7 +189,7 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endp
         });
         if !started {
             error!("write to disabled ep {}", ep);
-            return Err(EndpointError::Disabled);
+            return Err(EndpointDisabledError);
         }
 
         // A write cancelled earlier left its packet armed: it still goes out when the host reads
@@ -192,8 +197,8 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endp
         poll_fn(|ctx| {
             st.waker.register(ctx.waker());
             critical_section::with(|_| {
-                if st.invalidated.load(Ordering::Relaxed) || !self.is_enabled() || bus_rst_pending() {
-                    Poll::Ready(Err(EndpointError::Disabled))
+                if st.invalidated.load(Ordering::Relaxed) || !self.enabled() || bus_rst_pending() {
+                    Poll::Ready(Err(EndpointDisabledError))
                 } else if st.armed.load(Ordering::Relaxed) {
                     Poll::Pending
                 } else {
@@ -216,7 +221,7 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endp
 
         // The checks and the arming in one go: the bus task may reconfigure in between.
         let armed = critical_section::with(|_| {
-            if st.invalidated.load(Ordering::Relaxed) || !self.is_enabled() || bus_rst_pending() {
+            if st.invalidated.load(Ordering::Relaxed) || !self.enabled() || bus_rst_pending() {
                 return false;
             }
             ack_stale_end(regs, ep, Direction::In);
@@ -230,7 +235,7 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endp
             true
         });
         if !armed {
-            return Err(EndpointError::Disabled);
+            return Err(EndpointDisabledError);
         }
 
         // Cancelling from here leaves the packet armed (see the wait above).
@@ -239,8 +244,8 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endp
 
             // A reconfiguration or a bus reset since this write started wins over its end.
             critical_section::with(|_| {
-                if st.invalidated.load(Ordering::Relaxed) || !self.is_enabled() || bus_rst_pending() {
-                    Poll::Ready(Err(EndpointError::Disabled))
+                if st.invalidated.load(Ordering::Relaxed) || !self.enabled() || bus_rst_pending() {
+                    Poll::Ready(Err(EndpointDisabledError))
                 } else if st.ready.load(Ordering::Acquire) {
                     st.ready.store(false, Ordering::Relaxed);
                     Poll::Ready(Ok(()))
@@ -253,14 +258,27 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endp
     }
 }
 
-impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointOut for Endpoint<'d, T, Out, SIZE> {
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
+impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endpoint<'d, T, In, SIZE> {
+    async fn write_transfer(&mut self, buf: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
+        let max_packet_size = usize::from(self.info.max_packet_size);
+        if buf.is_empty() {
+            return Ok(self.write_packet(&[]).await?);
+        }
+        for chunk in buf.chunks(max_packet_size) {
+            self.write_packet(chunk).await?;
+        }
+        if needs_zlp && buf.len() % max_packet_size == 0 {
+            self.write_packet(&[]).await?;
+        }
+        Ok(())
+    }
+}
+
+impl<'d, T: Instance, const SIZE: usize> Endpoint<'d, T, Out, SIZE> {
+    /// Receives one packet. A packet larger than `buf` is dropped with `BufferOverflow`.
+    async fn read_packet(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
         let ep = self.info.addr.index();
         trace!("endpoint {} OUT", ep);
-        // Before anything else: a packet kept for the next read stays.
-        if buf.len() < usize::from(self.info.max_packet_size) {
-            return Err(EndpointError::BufferOverflow);
-        }
 
         let regs = T::regs();
         let rx_addr = ep_buf_addr(ep);
@@ -273,7 +291,7 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointOut for End
         // returned, a reception that read left armed is waited for, otherwise this read arms. From
         // here on, a reconfiguration ends this read with `Disabled`.
         let kept = critical_section::with(|_| {
-            if !self.is_enabled() || bus_rst_pending() {
+            if !self.enabled() || bus_rst_pending() {
                 return Err(EndpointError::Disabled);
             }
             st.invalidated.store(false, Ordering::Relaxed);
@@ -310,7 +328,7 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointOut for End
                     // Invalidation, completion and length together, so a reconfiguration cannot slip in.
                     // A reconfiguration or a bus reset since this read started wins over its end.
                     critical_section::with(|_| {
-                        if st.invalidated.load(Ordering::Relaxed) || !self.is_enabled() || bus_rst_pending() {
+                        if st.invalidated.load(Ordering::Relaxed) || !self.enabled() || bus_rst_pending() {
                             Poll::Ready(Err(EndpointError::Disabled))
                         } else if st.ready.load(Ordering::Acquire) {
                             st.ready.store(false, Ordering::Relaxed);
@@ -331,7 +349,24 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointOut for End
     }
 }
 
-pub struct ControlPipe<'d, T, const SIZE: usize> {
+impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointOut for Endpoint<'d, T, Out, SIZE> {
+    async fn read_transfer(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
+        let max_packet_size = usize::from(self.info.max_packet_size);
+        let mut total = 0;
+        loop {
+            let chunk_len = (buf.len() - total).min(max_packet_size);
+            let n = self.read_packet(&mut buf[total..total + chunk_len]).await?;
+            total += n;
+            if n < max_packet_size || total == buf.len() {
+                break;
+            }
+        }
+        Ok(total)
+    }
+}
+
+/// The control pipe, which `Bus` drives with its `control_*` methods.
+pub(crate) struct ControlPipe<'d, T, const SIZE: usize> {
     max_packet_size: u16,
     _phantom: PhantomData<&'d mut (T, EndpointDataBuffer<SIZE>)>,
 }
@@ -347,7 +382,7 @@ impl<'d, T: Instance, const SIZE: usize> ControlPipe<'d, T, SIZE> {
     async fn wait_ep0_in(&self) -> Result<(), EndpointError> {
         poll_fn(|ctx| {
             EP0_WAKER.register(ctx.waker());
-            if setup_pending() || bus_rst_pending() {
+            if control_aborted() {
                 Poll::Ready(Err(EndpointError::Disabled))
             } else if IN_STATE[0].ready.load(Ordering::Acquire) {
                 IN_STATE[0].ready.store(false, Ordering::Relaxed);
@@ -362,7 +397,7 @@ impl<'d, T: Instance, const SIZE: usize> ControlPipe<'d, T, SIZE> {
     async fn wait_ep0_out(&self) -> Result<usize, EndpointError> {
         poll_fn(|ctx| {
             EP0_WAKER.register(ctx.waker());
-            if setup_pending() || bus_rst_pending() {
+            if control_aborted() {
                 Poll::Ready(Err(EndpointError::Disabled))
             } else if OUT_STATE[0].ready.load(Ordering::Acquire) {
                 OUT_STATE[0].ready.store(false, Ordering::Relaxed);
@@ -376,7 +411,7 @@ impl<'d, T: Instance, const SIZE: usize> ControlPipe<'d, T, SIZE> {
 
     /// Runs the zero-length IN status stage; returns `false` if aborted by a new SETUP or bus reset.
     async fn status_in(&self) -> bool {
-        if setup_pending() || bus_rst_pending() {
+        if control_aborted() {
             return false;
         }
         let regs = T::regs();
@@ -399,23 +434,18 @@ impl<'d, T: Instance, const SIZE: usize> ControlPipe<'d, T, SIZE> {
     }
 }
 
-impl<'d, T, const SIZE: usize> embassy_usb_driver::ControlPipe for ControlPipe<'d, T, SIZE>
-where
-    T: Instance,
-{
-    fn max_packet_size(&self) -> usize {
+impl<'d, T: Instance, const SIZE: usize> ControlPipe<'d, T, SIZE> {
+    pub(crate) fn max_packet_size(&self) -> usize {
         usize::from(self.max_packet_size)
     }
 
-    async fn setup(&mut self) -> [u8; 8] {
-        poll_fn(|ctx| {
-            EP0_WAKER.register(ctx.waker());
-            match take_setup() {
-                Some(data) => Poll::Ready(data),
-                None => Poll::Pending,
-            }
-        })
-        .await
+    /// Takes a pending SETUP packet.
+    pub(crate) fn poll_setup(&mut self, ctx: &mut Context<'_>) -> Poll<[u8; 8]> {
+        EP0_WAKER.register(ctx.waker());
+        match take_setup() {
+            Some(data) => Poll::Ready(data),
+            None => Poll::Pending,
+        }
     }
 
     async fn data_out(&mut self, buf: &mut [u8], first: bool, _last: bool) -> Result<usize, EndpointError> {
@@ -424,7 +454,7 @@ where
         if buf.len() > usize::from(self.max_packet_size) {
             return Err(EndpointError::BufferOverflow);
         }
-        if setup_pending() || bus_rst_pending() {
+        if control_aborted() {
             return Err(EndpointError::Disabled);
         }
 
@@ -457,7 +487,7 @@ where
         if data.len() > usize::from(self.max_packet_size) {
             return Err(EndpointError::BufferOverflow);
         }
-        if setup_pending() || bus_rst_pending() {
+        if control_aborted() {
             return Err(EndpointError::Disabled);
         }
 
@@ -482,7 +512,7 @@ where
         tx_guard.completed = true;
 
         if last {
-            if setup_pending() || bus_rst_pending() {
+            if control_aborted() {
                 return Err(EndpointError::Disabled);
             }
             let mut rx_guard = RxDropGuard::<T> {
@@ -506,11 +536,47 @@ where
         Ok(())
     }
 
-    async fn accept(&mut self) {
+    pub(crate) async fn data_out_transfer(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
+        let max_packet_size = self.max_packet_size();
+        let mut total = 0;
+        let mut first = true;
+        loop {
+            let chunk = &mut buf[total..];
+            let chunk_len = chunk.len().min(max_packet_size);
+            let last = chunk.len() == chunk_len;
+            let n = self.data_out(&mut chunk[..chunk_len], first, last).await?;
+            total += n;
+            first = false;
+            if n < chunk_len || last {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    pub(crate) async fn data_in_transfer(&mut self, data: &[u8], needs_zlp: bool) -> Result<(), EndpointDisabledError> {
+        let max_packet_size = self.max_packet_size();
+        let mut packets = data.len().div_ceil(max_packet_size).max(1);
+        if needs_zlp && !data.is_empty() && data.len() % max_packet_size == 0 {
+            packets += 1;
+        }
+        let mut chunks = data.chunks(max_packet_size);
+        for i in 0..packets {
+            // Past the end of `data`, the ZLP.
+            let chunk = chunks.next().unwrap_or(&[]);
+            // The only other error is a status stage with data, which aborts the request too.
+            self.data_in(chunk, i == 0, i == packets - 1)
+                .await
+                .map_err(|_| EndpointDisabledError)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn accept(&mut self) {
         let _ = self.status_in().await;
     }
 
-    async fn reject(&mut self) {
+    pub(crate) async fn reject(&mut self) {
         let regs = T::regs();
         critical_section::with(|_| {
             IN_STATE[0].reset();
@@ -520,7 +586,7 @@ where
         });
     }
 
-    async fn accept_set_address(&mut self, addr: u8) {
+    pub(crate) async fn accept_set_address(&mut self, addr: u8) {
         if self.status_in().await {
             regs::set_device_address(T::regs(), addr);
         }
