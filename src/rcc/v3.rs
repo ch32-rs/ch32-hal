@@ -321,11 +321,11 @@ fn pll2_rate(config: &Config) -> Option<Rate> {
 }
 
 /// The PLL3 output the built-in 10M Ethernet PHY needs (reference manual §27.1.4.5.1).
-#[cfg(any(eth_v1, emac_v1))]
+#[cfg(emac_v1)]
 const PHY_PLL3_HZ: u32 = 60_000_000;
 
 /// Who gives the built-in Ethernet PHY its 60 MHz PLL3 clock, as the last `init` left it.
-#[cfg(any(eth_v1, emac_v1))]
+#[cfg(emac_v1)]
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum PhyPll3 {
     /// `init` had no `pllx`: the Ethernet driver sets PLL3 itself.
@@ -336,11 +336,11 @@ pub(crate) enum PhyPll3 {
     Missing,
 }
 
-#[cfg(any(eth_v1, emac_v1))]
+#[cfg(emac_v1)]
 static PHY_PLL3: AtomicU32 = AtomicU32::new(PhyPll3::Driver as u32);
 
 /// Whether `pllx` runs PLL3 at the 60 MHz the built-in Ethernet PHY needs.
-#[cfg(any(eth_v1, emac_v1))]
+#[cfg(emac_v1)]
 fn pll3_for_phy(hse: Option<Hertz>, pllx: Pllx) -> bool {
     match (hse, pllx.pll3) {
         (Some(hse), Some(mul)) => pllx_rate(hse, pllx.prediv2, mul).within(PHY_PLL3_HZ, PHY_PLL3_HZ),
@@ -348,7 +348,7 @@ fn pll3_for_phy(hse: Option<Hertz>, pllx: Pllx) -> bool {
     }
 }
 
-#[cfg(any(eth_v1, emac_v1))]
+#[cfg(emac_v1)]
 pub(crate) fn phy_pll3() -> PhyPll3 {
     match PHY_PLL3.load(Ordering::Relaxed) {
         x if x == PhyPll3::Ready as u32 => PhyPll3::Ready,
@@ -367,13 +367,13 @@ pub(crate) unsafe fn init(config: Config) {
     if let (PllSource::PLL2, Some(pll)) = (config.pll_src, config.pll) {
         validate_pll2_source(&config, pll);
     }
-    #[cfg(any(eth_v1, emac_v1))]
+    #[cfg(emac_v1)]
     let phy_pll3 = match config.pllx {
         None => PhyPll3::Driver,
         Some(pllx) if pll3_for_phy(config.hse.map(|hse| hse.freq), pllx) => PhyPll3::Ready,
         Some(_) => PhyPll3::Missing,
     };
-    #[cfg(any(eth_v1, emac_v1))]
+    #[cfg(emac_v1)]
     PHY_PLL3.store(phy_pll3 as u32, Ordering::Relaxed);
 
     // Configure HSI
