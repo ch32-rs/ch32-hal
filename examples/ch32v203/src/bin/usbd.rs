@@ -100,5 +100,9 @@ async fn echo<'d, T: Instance + 'd>(class: &mut CdcAcmClass<'d, Driver<'d, T>>) 
         let n = class.read_packet(&mut buf).await?;
         let data = &buf[..n];
         class.write_packet(data).await?;
+        // A full packet doesn't end the host's read; a zero-length packet does.
+        if n == buf.len() {
+            class.write_packet(&[]).await?;
+        }
     }
 }
