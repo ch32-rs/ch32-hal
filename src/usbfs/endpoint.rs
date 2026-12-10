@@ -1,10 +1,13 @@
 use core::marker::PhantomData;
-use core::task::Poll;
+use core::task::{Context, Poll};
 
-use embassy_usb_driver::{EndpointError, EndpointInfo, Unsupported};
+use embassy_usb_driver::{EndpointDisabledError, EndpointError, EndpointInfo};
 use futures::future::poll_fn;
 
-use super::{endpoint_is_enabled, set_ep_dma, set_ep_tx_len, Instance, EP_MAX_PACKET_SIZE, EP_WAKERS};
+use super::{
+    control_aborted, endpoint_is_enabled, endpoint_is_stalled, endpoint_set_stalled, set_ep_dma, set_ep_tx_len,
+    Instance, EP_MAX_PACKET_SIZE, EP_WAKERS,
+};
 use crate::interrupt::typelevel::Interrupt;
 use crate::pac::usb::vals::{EpRxResponse, EpTxResponse, UsbToken};
 use crate::usb::{Dir, EndpointData, In, Out};
@@ -45,25 +48,30 @@ impl<'d, T: Instance, D: Dir, const SIZE: usize> Endpoint<'d, T, D, SIZE> {
 }
 
 impl<'d, T: Instance, D: Dir, const SIZE: usize> embassy_usb_driver::Endpoint for Endpoint<'d, T, D, SIZE> {
-    fn info(&self) -> &EndpointInfo {
-        &self.info
+    fn info(&self) -> EndpointInfo {
+        self.info
     }
 
     async fn wait_enabled(&mut self) {
         self.wait_enabled_internal().await
     }
 
-    fn set_stall(&mut self, _stalled: bool) -> Result<(), Unsupported> {
-        Err(Unsupported)
+    async fn set_stalled(&mut self, stalled: bool) {
+        endpoint_set_stalled(T::regs(), self.info.addr, stalled);
     }
 
-    fn is_stalled(&self) -> Result<bool, Unsupported> {
-        Err(Unsupported)
+    fn is_stalled(&self) -> bool {
+        endpoint_is_stalled(T::regs(), self.info.addr)
+    }
+
+    fn is_enabled(&self) -> bool {
+        Endpoint::is_enabled(self)
     }
 }
 
-impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endpoint<'d, T, In, SIZE> {
-    async fn write(&mut self, buf: &[u8]) -> Result<(), EndpointError> {
+impl<'d, T: Instance, const SIZE: usize> Endpoint<'d, T, In, SIZE> {
+    /// Sends one packet of at most `max_packet_size` bytes.
+    async fn write_packet(&mut self, buf: &[u8]) -> Result<(), EndpointError> {
         trace!("endpoint {} IN", self.info.addr.index());
         if !self.is_enabled() {
             error!("write to disabled ep {}", self.info.addr.index());
@@ -114,8 +122,25 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endp
     }
 }
 
-impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointOut for Endpoint<'d, T, Out, SIZE> {
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
+impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endpoint<'d, T, In, SIZE> {
+    async fn write_transfer(&mut self, buf: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
+        let max_packet_size = usize::from(self.info.max_packet_size);
+        if buf.is_empty() {
+            return self.write_packet(&[]).await;
+        }
+        for chunk in buf.chunks(max_packet_size) {
+            self.write_packet(chunk).await?;
+        }
+        if needs_zlp && buf.len() % max_packet_size == 0 {
+            self.write_packet(&[]).await?;
+        }
+        Ok(())
+    }
+}
+
+impl<'d, T: Instance, const SIZE: usize> Endpoint<'d, T, Out, SIZE> {
+    /// Receives one packet. A packet larger than `buf` is dropped with `BufferOverflow`.
+    async fn read_packet(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
         trace!("endpoint {} OUT", self.info.addr.index());
         if !self.is_enabled() {
             error!("OUT disabled EP");
@@ -140,8 +165,12 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointOut for End
                     let ret = match status.mask_token() {
                         UsbToken::OUT => {
                             let len = regs.rx_len().read().0 as usize;
-                            self.data.buffer.read_volatile(&mut buf[..len]);
-                            Poll::Ready(Ok(len))
+                            if len > buf.len() {
+                                Poll::Ready(Err(EndpointError::BufferOverflow))
+                            } else {
+                                self.data.buffer.read_volatile(&mut buf[..len]);
+                                Poll::Ready(Ok(len))
+                            }
                         }
                         token => {
                             error!("Unexpected USB Token {}", token.to_bits());
@@ -169,7 +198,24 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointOut for End
     }
 }
 
-pub struct ControlPipe<'d, T, const SIZE: usize> {
+impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointOut for Endpoint<'d, T, Out, SIZE> {
+    async fn read_transfer(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
+        let max_packet_size = usize::from(self.info.max_packet_size);
+        let mut total = 0;
+        loop {
+            let chunk_len = (buf.len() - total).min(max_packet_size);
+            let n = self.read_packet(&mut buf[total..total + chunk_len]).await?;
+            total += n;
+            if n < max_packet_size || total == buf.len() {
+                break;
+            }
+        }
+        Ok(total)
+    }
+}
+
+/// The control pipe, which `Bus` drives with its `control_*` methods.
+pub(crate) struct ControlPipe<'d, T, const SIZE: usize> {
     ep0_buf: EndpointData<'d, SIZE>,
     _phantom: PhantomData<T>,
 }
@@ -183,51 +229,50 @@ impl<'d, T: Instance, const SIZE: usize> ControlPipe<'d, T, SIZE> {
     }
 }
 
-impl<'d, T, const SIZE: usize> embassy_usb_driver::ControlPipe for ControlPipe<'d, T, SIZE>
-where
-    T: Instance,
-{
-    fn max_packet_size(&self) -> usize {
+impl<'d, T: Instance, const SIZE: usize> ControlPipe<'d, T, SIZE> {
+    pub(crate) fn max_packet_size(&self) -> usize {
         usize::from(EP_MAX_PACKET_SIZE)
     }
 
-    async fn setup(&mut self) -> [u8; 8] {
-        poll_fn(move |ctx| {
-            super::EP_WAKERS[0].register(ctx.waker());
-            let poll_result = {
-                let regs = T::regs();
-                if regs.int_fg().read().transfer() {
-                    let int_status = regs.int_st().read();
+    /// Takes a pending SETUP packet.
+    pub(crate) fn poll_setup(&mut self, ctx: &mut Context<'_>) -> Poll<[u8; 8]> {
+        super::EP_WAKERS[0].register(ctx.waker());
+        let poll_result = {
+            let regs = T::regs();
+            if regs.int_fg().read().transfer() {
+                let int_status = regs.int_st().read();
 
-                    // Assume SETUP is always for EP0 — hardware may not set
-                    // mask_uis_endp to 0 when the SETUP packet arrives.
-                    match int_status.mask_token() {
-                        UsbToken::SETUP => {
-                            regs.uep_ctrl(0).write(|w| {
-                                w.set_mask_t_res(EpTxResponse::NAK);
-                                w.set_mask_r_res(EpRxResponse::NAK);
-                            });
+                // Assume SETUP is always for EP0 — hardware may not set
+                // mask_uis_endp to 0 when the SETUP packet arrives.
+                match int_status.mask_token() {
+                    UsbToken::SETUP => {
+                        regs.uep_ctrl(0).write(|w| {
+                            w.set_mask_t_res(EpTxResponse::NAK);
+                            w.set_mask_r_res(EpRxResponse::NAK);
+                        });
 
-                            let mut data = [0u8; 8];
-                            self.ep0_buf.buffer.read_volatile(&mut data[..8]);
+                        let mut data = [0u8; 8];
+                        self.ep0_buf.buffer.read_volatile(&mut data[..8]);
 
-                            regs.int_fg().write(|v| v.set_transfer(true));
-                            Poll::Ready(data)
-                        }
-                        _ => Poll::Pending,
+                        regs.int_fg().write(|v| v.set_transfer(true));
+                        Poll::Ready(data)
                     }
-                } else {
-                    Poll::Pending
+                    _ => Poll::Pending,
                 }
-            };
-            unsafe { T::Interrupt::enable() };
-            poll_result
-        })
-        .await
+            } else {
+                Poll::Pending
+            }
+        };
+        unsafe { T::Interrupt::enable() };
+        poll_result
     }
 
     async fn data_out(&mut self, buf: &mut [u8], first: bool, _last: bool) -> Result<usize, EndpointError> {
         let regs = T::regs();
+
+        if control_aborted(regs) {
+            return Err(EndpointError::Disabled);
+        }
 
         if buf.len() > self.ep0_buf.max_packet_size as usize {
             return Err(EndpointError::BufferOverflow);
@@ -247,6 +292,9 @@ where
 
         let bytes_read = poll_fn(|ctx| {
             super::EP_WAKERS[0].register(ctx.waker());
+            if control_aborted(regs) {
+                return Poll::Ready(Err(EndpointError::Disabled));
+            }
 
             let ret = if regs.int_fg().read().transfer() {
                 let status = regs.int_st().read();
@@ -282,6 +330,10 @@ where
     async fn data_in(&mut self, data: &[u8], first: bool, last: bool) -> Result<(), EndpointError> {
         let regs = T::regs();
 
+        if control_aborted(regs) {
+            return Err(EndpointError::Disabled);
+        }
+
         if data.len() > self.ep0_buf.max_packet_size as usize {
             return Err(EndpointError::BufferOverflow);
         }
@@ -303,6 +355,9 @@ where
 
         poll_fn(|ctx| {
             super::EP_WAKERS[0].register(ctx.waker());
+            if control_aborted(regs) {
+                return Poll::Ready(Err(EndpointError::Disabled));
+            }
             let poll_result = {
                 let interrupt_flags = regs.int_fg().read();
                 if interrupt_flags.transfer() {
@@ -343,6 +398,9 @@ where
 
             poll_fn(|ctx| {
                 super::EP_WAKERS[0].register(ctx.waker());
+                if control_aborted(regs) {
+                    return Poll::Ready(Err(EndpointError::Disabled));
+                }
 
                 let poll_res = if regs.int_fg().read().transfer() {
                     let status = regs.int_st().read();
@@ -384,8 +442,48 @@ where
         Ok(())
     }
 
-    async fn accept(&mut self) {
+    pub(crate) async fn data_out_transfer(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
+        let max_packet_size = self.max_packet_size();
+        let mut total = 0;
+        let mut first = true;
+        loop {
+            let chunk = &mut buf[total..];
+            let chunk_len = chunk.len().min(max_packet_size);
+            let last = chunk.len() == chunk_len;
+            let n = self.data_out(&mut chunk[..chunk_len], first, last).await?;
+            total += n;
+            first = false;
+            if n < chunk_len || last {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    pub(crate) async fn data_in_transfer(&mut self, data: &[u8], needs_zlp: bool) -> Result<(), EndpointDisabledError> {
+        let max_packet_size = self.max_packet_size();
+        let mut packets = data.len().div_ceil(max_packet_size).max(1);
+        if needs_zlp && !data.is_empty() && data.len() % max_packet_size == 0 {
+            packets += 1;
+        }
+        let mut chunks = data.chunks(max_packet_size);
+        for i in 0..packets {
+            // Past the end of `data`, the ZLP.
+            let chunk = chunks.next().unwrap_or(&[]);
+            // The only other error is a status stage with data, which aborts the request too.
+            self.data_in(chunk, i == 0, i == packets - 1)
+                .await
+                .map_err(|_| EndpointDisabledError)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn accept(&mut self) {
         let regs = T::regs();
+
+        if control_aborted(regs) {
+            return;
+        }
 
         set_ep_tx_len(regs, 0, 0);
         regs.uep_ctrl(0).modify(|v| {
@@ -395,6 +493,9 @@ where
 
         poll_fn(|ctx| {
             super::EP_WAKERS[0].register(ctx.waker());
+            if control_aborted(regs) {
+                return Poll::Ready(());
+            }
 
             let res = if regs.int_fg().read().transfer() {
                 let status = regs.int_st().read();
@@ -421,7 +522,7 @@ where
         .await;
     }
 
-    async fn reject(&mut self) {
+    pub(crate) async fn reject(&mut self) {
         let regs = T::regs();
         regs.uep_ctrl(0).write(|v| {
             v.set_mask_r_res(EpRxResponse::STALL);
@@ -429,7 +530,7 @@ where
         });
     }
 
-    async fn accept_set_address(&mut self, addr: u8) {
+    pub(crate) async fn accept_set_address(&mut self, addr: u8) {
         self.accept().await;
         T::regs().dev_ad().write(|v| {
             v.set_mask_usb_addr(addr);
