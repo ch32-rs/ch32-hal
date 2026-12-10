@@ -4,7 +4,7 @@
 //! - alt setting 0: idle, no endpoints
 //! - alt setting 1: isochronous OUT + IN, 64-byte packets, one packet per microframe
 //!
-//! OUT packets are drained by a task with `read()` (the interrupt fills a 16-slot ring).
+//! OUT packets are drained by a task with `read_transfer()` (the interrupt fills a 16-slot ring).
 //! IN packets are built in the SOF callback (every 125 us at high speed) with
 //! `iso_in_fill()` and carry the IN sequence, the last OUT sequence seen, the microframe
 //! number, the OUT packet counter and the OUT ring's overrun counter. An
@@ -172,9 +172,9 @@ async fn main(_spawner: Spawner) {
 async fn drain<E: EndpointOut>(mut ep: E) {
     let mut buf = [0u8; EP_SIZE as usize];
     loop {
-        // alt setting 0 disables the endpoint; `read` fails with `Disabled` then
+        // alt setting 0 disables the endpoint; `read_transfer` fails with `Disabled` then
         ep.wait_enabled().await;
-        match ep.read(&mut buf).await {
+        match ep.read_transfer(&mut buf).await {
             Ok(n) if n >= 4 => {
                 let seq = u32::from_le_bytes(buf[..4].try_into().unwrap());
                 critical_section::with(|cs| {
