@@ -7,12 +7,13 @@
 use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use core::task::Poll;
+use core::task::{Context, Poll};
 
 use embassy_sync::waitqueue::AtomicWaker;
 use embassy_usb_driver as driver;
 use embassy_usb_driver::{
-    Direction, EndpointAddress, EndpointAllocError, EndpointError, EndpointInfo, EndpointType, Event, Unsupported,
+    Direction, EndpointAddress, EndpointAllocError, EndpointConfig, EndpointDisabledError, EndpointError,
+    EndpointInfo, EndpointInterval, EndpointType, Event, Unsupported,
 };
 
 use crate::gpio::Speed;
@@ -52,6 +53,9 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
 
         if istr.wkup() {
             IRQ_RESUME.store(true, Ordering::Relaxed);
+            // A suspend that this resume ends is over. Left set, it is reported after the resume,
+            // and `control_aborted` takes it for a suspend in the middle of a control transfer.
+            IRQ_SUSPEND.store(false, Ordering::Relaxed);
             regs.cntr().modify(|w| {
                 w.set_fsusp(false);
                 w.set_lpmode(false);
@@ -332,7 +336,7 @@ impl<'d, T: Instance> Driver<'d, T> {
         ep_type: EndpointType,
         ep_addr: Option<EndpointAddress>,
         max_packet_size: u16,
-        interval_ms: u8,
+        interval: EndpointInterval,
     ) -> Result<Endpoint<'d, T, D>, driver::EndpointAllocError> {
         let index = if let Some(addr) = ep_addr {
             // Use the specified endpoint address
@@ -386,13 +390,12 @@ impl<'d, T: Instance> Driver<'d, T> {
 
         Ok(Endpoint {
             _phantom: PhantomData,
-            info: EndpointInfo {
-                addr: EndpointAddress::from_parts(index, D::dir()),
+            info: EndpointInfo::new(
+                EndpointAddress::from_parts(index, D::dir()),
                 ep_type,
                 max_packet_size,
-                interval_ms,
-                max_burst: 0,
-            },
+                interval,
+            ),
             buf,
         })
     }
@@ -401,29 +404,36 @@ impl<'d, T: Instance> Driver<'d, T> {
 impl<'d, T: Instance> driver::Driver<'d> for Driver<'d, T> {
     type EndpointOut = Endpoint<'d, T, Out>;
     type EndpointIn = Endpoint<'d, T, In>;
-    type ControlPipe = ControlPipe<'d, T>;
     type Bus = Bus<'d, T>;
 
-    fn alloc_endpoint_in(
-        &mut self,
-        config: &driver::EndpointConfig,
-    ) -> Result<Self::EndpointIn, driver::EndpointAllocError> {
-        self.alloc_endpoint(config.ep_type, config.addr, config.max_packet_size, config.interval_ms)
+    fn max_speed(&self) -> driver::Speed {
+        driver::Speed::Full
     }
 
-    fn alloc_endpoint_out(
-        &mut self,
-        config: &driver::EndpointConfig,
-    ) -> Result<Self::EndpointOut, driver::EndpointAllocError> {
-        self.alloc_endpoint(config.ep_type, config.addr, config.max_packet_size, config.interval_ms)
+    fn alloc_endpoint_in(&mut self, config: &EndpointConfig) -> Result<Self::EndpointIn, driver::EndpointAllocError> {
+        self.alloc_endpoint(config.ep_type, config.addr, config.max_packet_size, config.interval)
     }
 
-    fn start(mut self, control_max_packet_size: u16) -> (Self::Bus, Self::ControlPipe) {
+    fn alloc_endpoint_out(&mut self, config: &EndpointConfig) -> Result<Self::EndpointOut, driver::EndpointAllocError> {
+        self.alloc_endpoint(config.ep_type, config.addr, config.max_packet_size, config.interval)
+    }
+
+    fn start(mut self, control_max_packet_size: u16) -> Self::Bus {
         let ep_out = self
-            .alloc_endpoint(EndpointType::Control, None, control_max_packet_size, 0)
+            .alloc_endpoint(
+                EndpointType::Control,
+                None,
+                control_max_packet_size,
+                EndpointInterval::NONE,
+            )
             .unwrap();
         let ep_in = self
-            .alloc_endpoint(EndpointType::Control, None, control_max_packet_size, 0)
+            .alloc_endpoint(
+                EndpointType::Control,
+                None,
+                control_max_packet_size,
+                EndpointInterval::NONE,
+            )
             .unwrap();
         assert_eq!(ep_out.info.addr.index(), 0);
         assert_eq!(ep_in.info.addr.index(), 0);
@@ -449,19 +459,17 @@ impl<'d, T: Instance> driver::Driver<'d> for Driver<'d, T> {
             ep_types[i - 1] = convert_type(self.alloc[i].ep_type);
         }
 
-        (
-            Bus {
-                phantom: PhantomData,
-                ep_types,
-                inited: false,
-            },
-            ControlPipe {
+        Bus {
+            phantom: PhantomData,
+            ep_types,
+            inited: false,
+            control: ControlPipe {
                 _phantom: PhantomData,
                 max_packet_size: control_max_packet_size,
                 ep_out,
                 ep_in,
             },
-        )
+        }
     }
 }
 
@@ -470,68 +478,112 @@ pub struct Bus<'d, T: Instance> {
     phantom: PhantomData<&'d mut T>,
     ep_types: [EpType; EP_COUNT - 1],
     inited: bool,
+    control: ControlPipe<'d, T>,
+}
+
+impl<'d, T: Instance> Bus<'d, T> {
+    /// Checks for bus events, without a pending SETUP packet.
+    fn poll_bus(&mut self, cx: &mut Context<'_>) -> Poll<Event> {
+        BUS_WAKER.register(cx.waker());
+
+        // TODO: implement VBUS detection.
+        if !self.inited {
+            self.inited = true;
+            return Poll::Ready(Event::PowerDetected);
+        }
+
+        let regs = T::regs();
+
+        if IRQ_RESUME.load(Ordering::Acquire) {
+            IRQ_RESUME.store(false, Ordering::Relaxed);
+            return Poll::Ready(Event::Resume);
+        }
+
+        if IRQ_RESET.load(Ordering::Acquire) {
+            IRQ_RESET.store(false, Ordering::Relaxed);
+            // A SETUP received before the reset belongs to a transfer the host abandoned.
+            EP0_SETUP.store(false, Ordering::Relaxed);
+            // A suspend from before the reset no longer applies: the reset ends the suspend
+            // state. When a control transfer held up this poll, both flags can be pending, and
+            // reporting the suspend after the reset makes embassy-usb wait for a resume
+            // instead of answering SETUPs.
+            IRQ_SUSPEND.store(false, Ordering::Relaxed);
+
+            regs.daddr().write(|w| {
+                w.set_ef(true);
+                w.set_add(0);
+            });
+
+            // The reset zeroed EP0, but a control transfer that the reset aborted may have
+            // written STAT since. Toggle to NAK from whatever STAT holds now.
+            let epr0 = regs.epr(0).read();
+            regs.epr(0).write(|w| {
+                w.set_ep_type(EpType::CONTROL);
+                w.set_stat_rx(Stat::from_bits(epr0.stat_rx().to_bits() ^ Stat::NAK.to_bits()));
+                w.set_stat_tx(Stat::from_bits(epr0.stat_tx().to_bits() ^ Stat::NAK.to_bits()));
+            });
+
+            for i in 1..EP_COUNT {
+                regs.epr(i).write(|w| {
+                    w.set_ea(i as _);
+                    w.set_ep_type(self.ep_types[i - 1]);
+                })
+            }
+
+            for w in &EP_IN_WAKERS {
+                w.wake()
+            }
+            for w in &EP_OUT_WAKERS {
+                w.wake()
+            }
+
+            return Poll::Ready(Event::Reset(driver::Speed::Full));
+        }
+
+        if IRQ_SUSPEND.load(Ordering::Acquire) {
+            IRQ_SUSPEND.store(false, Ordering::Relaxed);
+            return Poll::Ready(Event::Suspend);
+        }
+
+        Poll::Pending
+    }
 }
 
 impl<'d, T: Instance> driver::Bus for Bus<'d, T> {
     async fn poll(&mut self) -> Event {
-        poll_fn(move |cx| {
-            BUS_WAKER.register(cx.waker());
-
-            // TODO: implement VBUS detection.
-            if !self.inited {
-                self.inited = true;
-                return Poll::Ready(Event::PowerDetected);
-            }
-
-            let regs = T::regs();
-
-            if IRQ_RESUME.load(Ordering::Acquire) {
-                IRQ_RESUME.store(false, Ordering::Relaxed);
-                return Poll::Ready(Event::Resume);
-            }
-
-            if IRQ_RESET.load(Ordering::Acquire) {
-                IRQ_RESET.store(false, Ordering::Relaxed);
-
-                regs.daddr().write(|w| {
-                    w.set_ef(true);
-                    w.set_add(0);
-                });
-
-                regs.epr(0).write(|w| {
-                    w.set_ep_type(EpType::CONTROL);
-                    w.set_stat_rx(Stat::NAK);
-                    w.set_stat_tx(Stat::NAK);
-                });
-
-                for i in 1..EP_COUNT {
-                    regs.epr(i).write(|w| {
-                        w.set_ea(i as _);
-                        w.set_ep_type(self.ep_types[i - 1]);
-                    })
-                }
-
-                for w in &EP_IN_WAKERS {
-                    w.wake()
-                }
-                for w in &EP_OUT_WAKERS {
-                    w.wake()
-                }
-
-                return Poll::Ready(Event::Reset);
-            }
-
-            if IRQ_SUSPEND.load(Ordering::Acquire) {
-                IRQ_SUSPEND.store(false, Ordering::Relaxed);
-                return Poll::Ready(Event::Suspend);
-            }
-
-            Poll::Pending
+        poll_fn(|cx| match self.poll_bus(cx) {
+            Poll::Ready(evt) => Poll::Ready(evt),
+            // A bus event goes first: it makes a SETUP received before it stale.
+            Poll::Pending => self.control.poll_setup(cx).map(Event::Setup),
         })
         .await
     }
 
-    fn endpoint_set_stalled(&mut self, ep_addr: EndpointAddress, stalled: bool) {
+    fn control_max_packet_size(&self) -> usize {
+        usize::from(self.control.max_packet_size)
+    }
+
+    async fn control_data_out(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
+        self.control.data_out_transfer(buf).await
+    }
+
+    async fn control_data_in(&mut self, data: &[u8], needs_zlp: bool) -> Result<(), EndpointDisabledError> {
+        self.control.data_in_transfer(data, needs_zlp).await
+    }
+
+    async fn control_accept(&mut self) {
+        self.control.accept().await
+    }
+
+    async fn control_reject(&mut self) {
+        self.control.reject()
+    }
+
+    async fn control_accept_set_address(&mut self, addr: u8) {
+        self.control.accept_set_address(addr).await
+    }
+
+    async fn endpoint_set_stalled(&mut self, ep_addr: EndpointAddress, stalled: bool) {
         set_endpoint_stalled::<T>(ep_addr, stalled);
     }
 
@@ -539,7 +591,7 @@ impl<'d, T: Instance> driver::Bus for Bus<'d, T> {
         is_endpoint_stalled::<T>(ep_addr)
     }
 
-    fn endpoint_set_enabled(&mut self, ep_addr: EndpointAddress, enabled: bool) {
+    async fn endpoint_set_enabled(&mut self, ep_addr: EndpointAddress, enabled: bool) {
         // This can race, so do a retry loop.
         // Enabling also resets the data toggle, except on isochronous endpoints, where it selects
         // the buffer. Writing DTOG's current value clears it.
@@ -582,6 +634,10 @@ impl<'d, T: Instance> driver::Bus for Bus<'d, T> {
                 EP_OUT_WAKERS[ep_addr.index()].wake();
             }
         }
+    }
+
+    fn endpoint_is_enabled(&mut self, ep_addr: EndpointAddress) -> bool {
+        is_endpoint_enabled::<T>(ep_addr)
     }
 
     async fn enable(&mut self) {
@@ -670,6 +726,14 @@ fn is_endpoint_stalled<T: Instance>(ep_addr: EndpointAddress) -> bool {
     }
 }
 
+fn is_endpoint_enabled<T: Instance>(ep_addr: EndpointAddress) -> bool {
+    let epr = T::regs().epr(ep_addr.index() as _).read();
+    match ep_addr.direction() {
+        Direction::In => epr.stat_tx() != Stat::DISABLED,
+        Direction::Out => epr.stat_rx() != Stat::DISABLED,
+    }
+}
+
 trait Dir {
     fn dir() -> Direction;
 }
@@ -716,8 +780,8 @@ impl<'d, T: Instance, D> Endpoint<'d, T, D> {
 }
 
 impl<'d, T: Instance> driver::Endpoint for Endpoint<'d, T, In> {
-    fn info(&self) -> &EndpointInfo {
-        &self.info
+    fn info(&self) -> EndpointInfo {
+        self.info
     }
 
     async fn wait_enabled(&mut self) {
@@ -734,19 +798,22 @@ impl<'d, T: Instance> driver::Endpoint for Endpoint<'d, T, In> {
         .await;
     }
 
-    fn set_stall(&mut self, stalled: bool) -> Result<(), Unsupported> {
+    async fn set_stalled(&mut self, stalled: bool) {
         set_endpoint_stalled::<T>(self.info.addr, stalled);
-        Ok(())
     }
 
-    fn is_stalled(&self) -> Result<bool, Unsupported> {
-        Ok(is_endpoint_stalled::<T>(self.info.addr))
+    fn is_stalled(&self) -> bool {
+        is_endpoint_stalled::<T>(self.info.addr)
+    }
+
+    fn is_enabled(&self) -> bool {
+        is_endpoint_enabled::<T>(self.info.addr)
     }
 }
 
 impl<'d, T: Instance> driver::Endpoint for Endpoint<'d, T, Out> {
-    fn info(&self) -> &EndpointInfo {
-        &self.info
+    fn info(&self) -> EndpointInfo {
+        self.info
     }
 
     async fn wait_enabled(&mut self) {
@@ -763,18 +830,21 @@ impl<'d, T: Instance> driver::Endpoint for Endpoint<'d, T, Out> {
         .await;
     }
 
-    fn set_stall(&mut self, stalled: bool) -> Result<(), Unsupported> {
+    async fn set_stalled(&mut self, stalled: bool) {
         set_endpoint_stalled::<T>(self.info.addr, stalled);
-        Ok(())
     }
 
-    fn is_stalled(&self) -> Result<bool, Unsupported> {
-        Ok(is_endpoint_stalled::<T>(self.info.addr))
+    fn is_stalled(&self) -> bool {
+        is_endpoint_stalled::<T>(self.info.addr)
+    }
+
+    fn is_enabled(&self) -> bool {
+        is_endpoint_enabled::<T>(self.info.addr)
     }
 }
 
-impl<'d, T: Instance> driver::EndpointOut for Endpoint<'d, T, Out> {
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
+impl<'d, T: Instance> Endpoint<'d, T, Out> {
+    async fn read_packet(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
         let index = self.info.addr.index();
         let stat = poll_fn(|cx| {
             EP_OUT_WAKERS[index].register(cx.waker());
@@ -810,12 +880,29 @@ impl<'d, T: Instance> driver::EndpointOut for Endpoint<'d, T, Out> {
     }
 }
 
-impl<'d, T: Instance> driver::EndpointIn for Endpoint<'d, T, In> {
-    async fn write(&mut self, buf: &[u8]) -> Result<(), EndpointError> {
-        if buf.len() > self.info.max_packet_size as usize {
-            return Err(EndpointError::BufferOverflow);
+impl<'d, T: Instance> driver::EndpointOut for Endpoint<'d, T, Out> {
+    async fn read_transfer(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
+        if self.info.ep_type == EndpointType::Isochronous {
+            // One packet per service interval, never merged with the next one.
+            return self.read_packet(buf).await;
         }
 
+        let max_packet_size = self.info.max_packet_size as usize;
+        let mut total = 0;
+        loop {
+            let chunk_len = (buf.len() - total).min(max_packet_size);
+            let n = self.read_packet(&mut buf[total..total + chunk_len]).await?;
+            total += n;
+            if n < max_packet_size || total == buf.len() {
+                break;
+            }
+        }
+        Ok(total)
+    }
+}
+
+impl<'d, T: Instance> Endpoint<'d, T, In> {
+    async fn write_packet(&mut self, buf: &[u8]) -> Result<(), EndpointDisabledError> {
         let index = self.info.addr.index();
 
         let stat = poll_fn(|cx| {
@@ -831,7 +918,7 @@ impl<'d, T: Instance> driver::EndpointIn for Endpoint<'d, T, In> {
         .await;
 
         if stat == Stat::DISABLED {
-            return Err(EndpointError::Disabled);
+            return Err(EndpointDisabledError);
         }
 
         self.write_data(buf);
@@ -850,30 +937,67 @@ impl<'d, T: Instance> driver::EndpointIn for Endpoint<'d, T, In> {
     }
 }
 
-/// USB control pipe.
-pub struct ControlPipe<'d, T: Instance> {
+impl<'d, T: Instance> driver::EndpointIn for Endpoint<'d, T, In> {
+    async fn write_transfer(&mut self, buf: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
+        let max_packet_size = self.info.max_packet_size as usize;
+        if self.info.ep_type == EndpointType::Isochronous {
+            // One packet per service interval, which `buf` must fit in. `needs_zlp` doesn't apply.
+            if buf.len() > max_packet_size {
+                return Err(EndpointError::BufferOverflow);
+            }
+            return Ok(self.write_packet(buf).await?);
+        }
+        if buf.is_empty() {
+            return Ok(self.write_packet(&[]).await?);
+        }
+        for chunk in buf.chunks(max_packet_size) {
+            self.write_packet(chunk).await?;
+        }
+        if needs_zlp && buf.len() % max_packet_size == 0 {
+            self.write_packet(&[]).await?;
+        }
+        Ok(())
+    }
+}
+
+/// The control pipe, which `Bus` drives with its `control_*` methods.
+struct ControlPipe<'d, T: Instance> {
     _phantom: PhantomData<&'d mut T>,
     max_packet_size: u16,
     ep_in: Endpoint<'d, T, In>,
     ep_out: Endpoint<'d, T, Out>,
 }
 
-impl<'d, T: Instance> driver::ControlPipe for ControlPipe<'d, T> {
-    fn max_packet_size(&self) -> usize {
-        usize::from(self.max_packet_size)
-    }
+/// Tells if the control transfer in progress can no longer complete, because the host abandoned
+/// it with a new SETUP, reset the bus, or the bus got suspended. A reset zeroes EP0's STAT, so
+/// without this a stage waits forever, and the event is never handled: embassy-usb doesn't poll
+/// the bus during a control transfer.
+fn control_aborted() -> bool {
+    // Leave the flags set: `Bus::poll` consumes all of them.
+    control_restarted() || IRQ_SUSPEND.load(Ordering::Acquire)
+}
 
-    async fn setup(&mut self) -> [u8; 8] {
+/// Tells if the host restarted the control transfer with a new SETUP, or reset the bus. Unlike a
+/// suspend, this means that a status stage that completed before it did not count.
+fn control_restarted() -> bool {
+    EP0_SETUP.load(Ordering::Relaxed) || IRQ_RESET.load(Ordering::Acquire)
+}
+
+/// Wake on the stage completing, a new SETUP, or a bus event.
+fn register_ep0_wakers(cx: &mut Context) {
+    EP_IN_WAKERS[0].register(cx.waker());
+    EP_OUT_WAKERS[0].register(cx.waker());
+    BUS_WAKER.register(cx.waker());
+}
+
+impl<'d, T: Instance> ControlPipe<'d, T> {
+    /// Takes a pending SETUP packet.
+    fn poll_setup(&mut self, cx: &mut Context<'_>) -> Poll<[u8; 8]> {
         loop {
-            poll_fn(|cx| {
-                EP_OUT_WAKERS[0].register(cx.waker());
-                if EP0_SETUP.load(Ordering::Relaxed) {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            })
-            .await;
+            EP_OUT_WAKERS[0].register(cx.waker());
+            if !EP0_SETUP.load(Ordering::Relaxed) {
+                return Poll::Pending;
+            }
 
             let mut buf = [0; 8];
             let rx_len = self.ep_out.read_data(&mut buf);
@@ -883,11 +1007,11 @@ impl<'d, T: Instance> driver::ControlPipe for ControlPipe<'d, T> {
 
             EP0_SETUP.store(false, Ordering::Relaxed);
 
-            return buf;
+            return Poll::Ready(buf);
         }
     }
 
-    async fn data_out(&mut self, buf: &mut [u8], first: bool, last: bool) -> Result<usize, EndpointError> {
+    async fn data_out_packet(&mut self, buf: &mut [u8], first: bool, last: bool) -> Result<usize, EndpointError> {
         let regs = T::regs();
 
         // When a SETUP is received, Stat/Stat is set to NAK.
@@ -919,11 +1043,11 @@ impl<'d, T: Instance> driver::ControlPipe for ControlPipe<'d, T> {
         }
 
         poll_fn(|cx| {
-            EP_OUT_WAKERS[0].register(cx.waker());
+            register_ep0_wakers(cx);
             let regs = T::regs();
             let epr = regs.epr(0).read();
             // wait for the interrupt to store the length
-            if epr.stat_rx() == Stat::NAK && !epr.ctr_rx() {
+            if control_aborted() || (epr.stat_rx() == Stat::NAK && !epr.ctr_rx()) {
                 Poll::Ready(())
             } else {
                 Poll::Pending
@@ -931,7 +1055,7 @@ impl<'d, T: Instance> driver::ControlPipe for ControlPipe<'d, T> {
         })
         .await;
 
-        if EP0_SETUP.load(Ordering::Relaxed) {
+        if control_aborted() {
             return Err(EndpointError::Disabled);
         }
 
@@ -952,11 +1076,7 @@ impl<'d, T: Instance> driver::ControlPipe for ControlPipe<'d, T> {
         Ok(rx_len)
     }
 
-    async fn data_in(&mut self, data: &[u8], first: bool, last: bool) -> Result<(), EndpointError> {
-        if data.len() > self.ep_in.info.max_packet_size as usize {
-            return Err(EndpointError::BufferOverflow);
-        }
-
+    async fn data_in_packet(&mut self, data: &[u8], first: bool, last: bool) -> Result<(), EndpointDisabledError> {
         let regs = T::regs();
 
         // When a SETUP is received, Stat is set to NAK.
@@ -984,10 +1104,9 @@ impl<'d, T: Instance> driver::ControlPipe for ControlPipe<'d, T> {
         }
 
         poll_fn(|cx| {
-            EP_IN_WAKERS[0].register(cx.waker());
-            EP_OUT_WAKERS[0].register(cx.waker());
+            register_ep0_wakers(cx);
             let regs = T::regs();
-            if regs.epr(0).read().stat_tx() == Stat::NAK {
+            if control_aborted() || regs.epr(0).read().stat_tx() == Stat::NAK {
                 Poll::Ready(())
             } else {
                 Poll::Pending
@@ -995,8 +1114,8 @@ impl<'d, T: Instance> driver::ControlPipe for ControlPipe<'d, T> {
         })
         .await;
 
-        if EP0_SETUP.load(Ordering::Relaxed) {
-            return Err(EndpointError::Disabled);
+        if control_aborted() {
+            return Err(EndpointDisabledError);
         }
 
         self.ep_in.write_data(data);
@@ -1010,6 +1129,55 @@ impl<'d, T: Instance> driver::ControlPipe for ControlPipe<'d, T> {
             w.set_ctr_tx(true); // don't clear
         });
 
+        Ok(())
+    }
+
+    async fn data_out_transfer(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
+        let max_packet_size = usize::from(self.max_packet_size);
+        let mut total = 0;
+        let mut first = true;
+        loop {
+            let chunk = &mut buf[total..];
+            let chunk_len = chunk.len().min(max_packet_size);
+            let last = chunk.len() == chunk_len;
+            let rx_len = self.data_out_packet(&mut chunk[..chunk_len], first, last).await?;
+            total += rx_len;
+            first = false;
+            if rx_len < chunk_len || last {
+                if !last {
+                    // The host ended the data stage early: prepare for the status stage.
+                    let regs = T::regs();
+                    let epr = regs.epr(0).read();
+                    regs.epr(0).write(|w| {
+                        w.set_ep_type(EpType::CONTROL);
+                        w.set_stat_rx(Stat::from_bits(epr.stat_rx().to_bits() ^ Stat::STALL.to_bits()));
+                        w.set_stat_tx(Stat::from_bits(epr.stat_tx().to_bits() ^ Stat::NAK.to_bits()));
+                        w.set_ctr_rx(true); // don't clear
+                        w.set_ctr_tx(true); // don't clear
+                    });
+                }
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    async fn data_in_transfer(&mut self, data: &[u8], needs_zlp: bool) -> Result<(), EndpointDisabledError> {
+        if data.is_empty() {
+            return self.data_in_packet(&[], true, true).await;
+        }
+        let max_packet_size = usize::from(self.max_packet_size);
+        let mut packets = data.len().div_ceil(max_packet_size);
+        if needs_zlp && data.len() % max_packet_size == 0 {
+            packets += 1;
+        }
+
+        let mut chunks = data.chunks(max_packet_size);
+        for i in 0..packets {
+            // Past the end of `data`, the ZLP.
+            let chunk = chunks.next().unwrap_or(&[]);
+            self.data_in_packet(chunk, i == 0, i == packets - 1).await?;
+        }
         Ok(())
     }
 
@@ -1031,9 +1199,10 @@ impl<'d, T: Instance> driver::ControlPipe for ControlPipe<'d, T> {
         // Wait is needed, so that we don't set the address too soon, breaking the status stage.
         // (embassy-usb sets the address after accept() returns)
         poll_fn(|cx| {
-            EP_IN_WAKERS[0].register(cx.waker());
+            register_ep0_wakers(cx);
             let regs = T::regs();
-            if regs.epr(0).read().stat_tx() == Stat::NAK {
+            // `accept` has no error to return; returning early is enough.
+            if control_aborted() || regs.epr(0).read().stat_tx() == Stat::NAK {
                 Poll::Ready(())
             } else {
                 Poll::Pending
@@ -1042,7 +1211,7 @@ impl<'d, T: Instance> driver::ControlPipe for ControlPipe<'d, T> {
         .await;
     }
 
-    async fn reject(&mut self) {
+    fn reject(&mut self) {
         let regs = T::regs();
 
         // Set IN+OUT to stall
@@ -1058,6 +1227,12 @@ impl<'d, T: Instance> driver::ControlPipe for ControlPipe<'d, T> {
 
     async fn accept_set_address(&mut self, addr: u8) {
         self.accept().await;
+
+        // The address changes only after a completed status stage (USB 2.0 §9.4.6). After a bus
+        // reset, Bus::poll sets address 0. A suspend does not undo the status stage.
+        if control_restarted() {
+            return;
+        }
 
         let regs = T::regs();
         regs.daddr().write(|w| {
