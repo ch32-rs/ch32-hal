@@ -94,7 +94,6 @@ mod interrupt_ext;
 
 pub use crate::_generated::{peripherals, Peripherals};
 
-#[cfg(not(time_driver_systick))]
 pub mod delay;
 pub mod dma;
 
