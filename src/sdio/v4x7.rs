@@ -39,6 +39,7 @@ pub use types::{Card, Config, DataBlock, Error, Signalling};
 
 const CMD_FLAGS: u32 = 0xc5;
 const DATA_FLAGS: u32 = 0x73a;
+#[cfg(feature = "embassy")]
 const DATA_INTERRUPTS: u32 = 0x33a;
 const ALL_FLAGS: u32 = 0x00c0_07ff;
 const R1_ERRORS: u32 = 0xfdff_e008;
