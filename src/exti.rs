@@ -271,6 +271,11 @@ mod exti_inner {
                     // single register
                     afio.exticr().modify(|w| w.set_exti(pin, port != 0));
                 }
+                #[cfg(afio_h4)]
+                {
+                    // stride: 4, len: 8, 16 lines
+                    afio.exticr(pin / 8).modify(|w| w.set_exti(pin % 8, port.into()));
+                }
 
                 // See-also: 7.4.3
                 #[cfg(not(exti_v4x7))]
