@@ -18,7 +18,7 @@ use defmt::info;
 use defmt_rtt as _;
 use embassy_executor::Spawner;
 use embassy_usb::class::cdc_acm::device::{CdcAcmClass, Config as CdcAcmConfig, State};
-use embassy_usb::{Builder, UsbDeviceSpeed, UsbVersion};
+use embassy_usb::{Builder, UsbVersion};
 use panic_halt as _;
 
 bind_interrupts!(struct Irqs {
@@ -88,7 +88,6 @@ async fn main(spawner: Spawner) -> ! {
     usb_config.serial_number = Some("H4-USBSS");
     usb_config.max_power = 100;
     usb_config.bcd_usb = UsbVersion::Three;
-    usb_config.max_speed = UsbDeviceSpeed::Super;
     usb_config.max_packet_size_0 = 9;
     let mut builder = Builder::new(
         driver,
