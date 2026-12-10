@@ -7,7 +7,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::waitqueue::AtomicWaker;
 use embassy_usb_driver::{
-    Direction, EndpointAddress, EndpointAllocError, EndpointInfo, EndpointType, Event, Unsupported,
+    Direction, EndpointAddress, EndpointAllocError, EndpointDisabledError, EndpointError, EndpointInfo, EndpointInterval, EndpointType, Event, Speed, Unsupported,
 };
 
 use super::control::ControlPipe;
@@ -181,7 +181,7 @@ pub(super) struct Inner {
     pub endpoints: [EndpointState; SLOTS],
     pub ep0: Buffer,
     pub powered: bool,
-    suspended: bool,
+    pub suspended: bool,
     events: u8,
     /// Slots whose tasks the interrupt handler has to wake.
     wake: u16,
@@ -255,10 +255,12 @@ pub(super) fn slot(index: usize, incoming: bool) -> usize {
     index * 2 + incoming as usize
 }
 
-fn packet_size_valid(kind: EndpointType, size: u16, interval: u8) -> bool {
+fn packet_size_valid(kind: EndpointType, size: u16, interval: EndpointInterval) -> bool {
     match kind {
         EndpointType::Bulk => size == 1024,
-        EndpointType::Interrupt | EndpointType::Isochronous => (1..=1024).contains(&size) && interval != 0,
+        EndpointType::Interrupt | EndpointType::Isochronous => {
+            (1..=1024).contains(&size) && interval.high_speed_b_interval(kind) != 0
+        }
         EndpointType::Control => false,
     }
 }
@@ -331,11 +333,11 @@ impl<'d, T: Instance> Driver<'d, T> {
             addr: requested,
             ep_type,
             max_packet_size,
-            interval_ms,
+            interval,
             max_burst,
             ..
         } = *config;
-        if !packet_size_valid(ep_type, max_packet_size, interval_ms)
+        if !packet_size_valid(ep_type, max_packet_size, interval)
             || max_burst > 15
             || config.max_streams != 0
             || config.mult != 0
@@ -356,13 +358,13 @@ impl<'d, T: Instance> Driver<'d, T> {
         if start + size > self.capacity {
             return Err(EndpointAllocError);
         }
-        let info = EndpointInfo {
-            addr: EndpointAddress::from_parts(index, direction),
+        let mut info = EndpointInfo::new(
+            EndpointAddress::from_parts(index, direction),
             ep_type,
             max_packet_size,
-            interval_ms,
-            max_burst,
-        };
+            interval,
+        );
+        info.max_burst = max_burst;
         let buffer = Buffer {
             address: self.memory + start,
             size,
@@ -376,8 +378,11 @@ impl<'d, T: Instance> Driver<'d, T> {
 impl<'d, T: Instance> embassy_usb_driver::Driver<'d> for Driver<'d, T> {
     type EndpointOut = Endpoint<'d, T, false>;
     type EndpointIn = Endpoint<'d, T, true>;
-    type ControlPipe = ControlPipe<'d, T>;
     type Bus = Bus<'d, T>;
+
+    fn max_speed(&self) -> Speed {
+        Speed::Super
+    }
 
     fn alloc_endpoint_out(
         &mut self,
@@ -393,7 +398,7 @@ impl<'d, T: Instance> embassy_usb_driver::Driver<'d> for Driver<'d, T> {
         self.allocate(config)
     }
 
-    fn start(self, control_max_packet_size: u16) -> (Self::Bus, Self::ControlPipe) {
+    fn start(self, control_max_packet_size: u16) -> Self::Bus {
         assert_eq!(
             usize::from(control_max_packet_size),
             EP0_SIZE,
@@ -410,12 +415,16 @@ impl<'d, T: Instance> embassy_usb_driver::Driver<'d> for Driver<'d, T> {
             inner.events = POWER;
             inner.setup = None;
         });
-        (Bus { _peri: self.peri }, ControlPipe::new())
+        Bus {
+            _peri: self.peri,
+            control: ControlPipe::new(),
+        }
     }
 }
 
 pub struct Bus<'d, T: Instance> {
     _peri: Peri<'d, T>,
+    control: ControlPipe<'d, T>,
 }
 
 impl<T: Instance> Bus<'_, T> {
@@ -509,6 +518,14 @@ impl<T: Instance> Bus<'_, T> {
         });
     }
 
+    pub(super) fn is_endpoint_enabled(address: EndpointAddress) -> bool {
+        address.index() < ENDPOINTS
+            && state::<T>().inner.lock(|inner| {
+                let inner = inner.borrow();
+                inner.powered && inner.endpoints[slot(address.index(), address.is_in())].enabled
+            })
+    }
+
     pub(super) fn is_endpoint_stalled(address: EndpointAddress) -> bool {
         address.index() < ENDPOINTS
             && state::<T>()
@@ -535,26 +552,59 @@ impl<T: Instance> embassy_usb_driver::Bus for Bus<'_, T> {
     async fn poll(&mut self) -> Event {
         poll_fn(|context| {
             state::<T>().bus_waker.register(context.waker());
-            state::<T>().inner.lock(|inner| {
+            let event = state::<T>().inner.lock(|inner| {
                 let mut inner = inner.borrow_mut();
                 for (flag, event) in [
                     (POWER, Event::PowerDetected),
-                    (RESET, Event::Reset),
+                    (RESET, Event::Reset(Speed::Super)),
                     (SUSPEND, Event::Suspend),
                     (RESUME, Event::Resume),
                 ] {
                     if inner.events & flag != 0 {
                         inner.events &= !flag;
-                        return Poll::Ready(event);
+                        return Some(event);
                     }
                 }
-                Poll::Pending
-            })
+                None
+            });
+            match event {
+                Some(event) => Poll::Ready(event),
+                // A bus event goes first: it makes a SETUP received before it stale.
+                None => self.control.poll_setup(context).map(Event::Setup),
+            }
         })
         .await
     }
 
-    fn endpoint_set_enabled(&mut self, address: EndpointAddress, enabled: bool) {
+    fn control_max_packet_size(&self) -> usize {
+        EP0_SIZE
+    }
+
+    async fn control_data_out(&mut self, buffer: &mut [u8]) -> Result<usize, EndpointError> {
+        self.control.data_out_transfer(buffer).await
+    }
+
+    async fn control_data_in(&mut self, data: &[u8], needs_zlp: bool) -> Result<(), EndpointDisabledError> {
+        self.control.data_in_transfer(data, needs_zlp).await
+    }
+
+    async fn control_accept(&mut self) {
+        self.control.accept().await
+    }
+
+    async fn control_reject(&mut self) {
+        self.control.reject().await
+    }
+
+    async fn control_accept_set_address(&mut self, address: u8) {
+        self.control.accept_set_address(address).await
+    }
+
+    fn endpoint_is_enabled(&mut self, address: EndpointAddress) -> bool {
+        Self::is_endpoint_enabled(address)
+    }
+
+    async fn endpoint_set_enabled(&mut self, address: EndpointAddress, enabled: bool) {
         let (index, incoming) = (address.index(), address.is_in());
         Self::with_endpoint(address, |regs, endpoint, config| {
             endpoint.reset(enabled);
@@ -569,7 +619,7 @@ impl<T: Instance> embassy_usb_driver::Bus for Bus<'_, T> {
         });
     }
 
-    fn endpoint_set_stalled(&mut self, address: EndpointAddress, stalled: bool) {
+    async fn endpoint_set_stalled(&mut self, address: EndpointAddress, stalled: bool) {
         Self::set_endpoint_stalled(address, stalled);
     }
 
@@ -613,7 +663,15 @@ impl Inner {
     fn raise(&mut self, event: u8) {
         match event {
             RESET => self.events = (self.events & POWER) | RESET,
-            SUSPEND if self.events & RESUME != 0 => self.events &= !RESUME,
+            // a suspend also ends a control transfer in progress
+            SUSPEND if self.events & RESUME != 0 => {
+                self.events &= !RESUME;
+                self.wake |= 1;
+            }
+            SUSPEND => {
+                self.events |= SUSPEND;
+                self.wake |= 1;
+            }
             RESUME if self.events & SUSPEND != 0 => self.events &= !SUSPEND,
             _ => self.events |= event,
         }

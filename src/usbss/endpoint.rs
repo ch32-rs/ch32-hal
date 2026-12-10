@@ -2,7 +2,7 @@ use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::task::Poll;
 
-use embassy_usb_driver::{EndpointError, EndpointInfo, Unsupported};
+use embassy_usb_driver::{EndpointError, EndpointInfo};
 
 use super::device::{dma_capable, slot, state, Buffer, Bus, Phase, Transfer};
 use super::Instance;
@@ -100,8 +100,8 @@ impl<'d, T: Instance, const IN: bool> Endpoint<'d, T, IN> {
 }
 
 impl<T: Instance, const IN: bool> embassy_usb_driver::Endpoint for Endpoint<'_, T, IN> {
-    fn info(&self) -> &EndpointInfo {
-        &self.info
+    fn info(&self) -> EndpointInfo {
+        self.info
     }
 
     async fn wait_enabled(&mut self) {
@@ -120,20 +120,22 @@ impl<T: Instance, const IN: bool> embassy_usb_driver::Endpoint for Endpoint<'_, 
         .await
     }
 
-    fn set_stall(&mut self, stalled: bool) -> Result<(), Unsupported> {
+    async fn set_stalled(&mut self, stalled: bool) {
         Bus::<T>::set_endpoint_stalled(self.info.addr, stalled);
-        Ok(())
     }
 
-    fn is_stalled(&self) -> Result<bool, Unsupported> {
-        Ok(Bus::<T>::is_endpoint_stalled(self.info.addr))
+    fn is_stalled(&self) -> bool {
+        Bus::<T>::is_endpoint_stalled(self.info.addr)
+    }
+
+    fn is_enabled(&self) -> bool {
+        Bus::<T>::is_endpoint_enabled(self.info.addr)
     }
 }
 
 impl<T: Instance> Endpoint<'_, T, false> {
-    /// Receives until a short packet or a full `buffer`, or just one packet
-    /// if `single`.
-    async fn receive(&mut self, buffer: &mut [u8], single: bool) -> Result<usize, EndpointError> {
+    /// Receives until a short packet or a full `buffer`.
+    async fn receive(&mut self, buffer: &mut [u8]) -> Result<usize, EndpointError> {
         let mps = self.max_packet_size();
         let mut total = 0;
         loop {
@@ -149,7 +151,6 @@ impl<T: Instance> Endpoint<'_, T, false> {
                     rest.len().next_multiple_of(mps).clamp(mps, self.buffer.size),
                 )
             };
-            let room = if single { mps } else { room };
             let received = self.run(address, room, false).await?;
             if !direct {
                 if received > rest.len() {
@@ -158,7 +159,7 @@ impl<T: Instance> Endpoint<'_, T, false> {
                 unsafe { self.buffer.read(&mut rest[..received]) };
             }
             total += received;
-            if single || received < room || total == buffer.len() {
+            if received < room || total == buffer.len() {
                 return Ok(total);
             }
         }
@@ -166,12 +167,8 @@ impl<T: Instance> Endpoint<'_, T, false> {
 }
 
 impl<T: Instance> embassy_usb_driver::EndpointOut for Endpoint<'_, T, false> {
-    async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, EndpointError> {
-        self.receive(buffer, true).await
-    }
-
     async fn read_transfer(&mut self, buffer: &mut [u8]) -> Result<usize, EndpointError> {
-        self.receive(buffer, false).await
+        self.receive(buffer).await
     }
 }
 
@@ -194,15 +191,9 @@ impl<T: Instance> Endpoint<'_, T, true> {
 }
 
 impl<T: Instance> embassy_usb_driver::EndpointIn for Endpoint<'_, T, true> {
-    async fn write(&mut self, buffer: &[u8]) -> Result<(), EndpointError> {
-        if buffer.len() > self.max_packet_size() {
-            return Err(EndpointError::BufferOverflow);
-        }
-        self.send(buffer, buffer.is_empty()).await
-    }
-
     async fn write_transfer(&mut self, buffer: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
-        self.send(buffer, needs_zlp && buffer.len() % self.max_packet_size() == 0)
-            .await
+        // An empty `buffer` is sent as a ZLP.
+        let zlp = buffer.is_empty() || (needs_zlp && buffer.len() % self.max_packet_size() == 0);
+        self.send(buffer, zlp).await
     }
 }
