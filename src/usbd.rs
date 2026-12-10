@@ -538,6 +538,8 @@ impl<'d, T: Instance> driver::Bus for Bus<'d, T> {
 
     fn endpoint_set_enabled(&mut self, ep_addr: EndpointAddress, enabled: bool) {
         // This can race, so do a retry loop.
+        // Enabling also resets the data toggle, except on isochronous endpoints, where it selects
+        // the buffer. Writing DTOG's current value clears it.
         let reg = T::regs().epr(ep_addr.index() as _);
         match ep_addr.direction() {
             Direction::In => {
@@ -547,11 +549,13 @@ impl<'d, T: Instance> driver::Bus for Bus<'d, T> {
                         true => Stat::NAK,
                     };
                     let r = reg.read();
-                    if r.stat_tx() == want_stat {
+                    let reset_dtog = enabled && r.ep_type() != EpType::ISO && r.dtog_tx();
+                    if r.stat_tx() == want_stat && !reset_dtog {
                         break;
                     }
                     let mut w = invariant(r);
                     w.set_stat_tx(Stat::from_bits(r.stat_tx().to_bits() ^ want_stat.to_bits()));
+                    w.set_dtog_tx(reset_dtog);
                     reg.write_value(w);
                 }
                 EP_IN_WAKERS[ep_addr.index()].wake();
@@ -563,11 +567,13 @@ impl<'d, T: Instance> driver::Bus for Bus<'d, T> {
                         true => Stat::VALID,
                     };
                     let r = reg.read();
-                    if r.stat_rx() == want_stat {
+                    let reset_dtog = enabled && r.ep_type() != EpType::ISO && r.dtog_rx();
+                    if r.stat_rx() == want_stat && !reset_dtog {
                         break;
                     }
                     let mut w = invariant(r);
                     w.set_stat_rx(Stat::from_bits(r.stat_rx().to_bits() ^ want_stat.to_bits()));
+                    w.set_dtog_rx(reset_dtog);
                     reg.write_value(w);
                 }
                 EP_OUT_WAKERS[ep_addr.index()].wake();
@@ -597,43 +603,55 @@ impl<'d, T: Instance> driver::Bus for Bus<'d, T> {
 /// endpoint alike.
 fn set_endpoint_stalled<T: Instance>(ep_addr: EndpointAddress, stalled: bool) {
     // This can race, so do a retry loop.
+    // Only bulk and interrupt endpoints have a halt. Clearing it also resets the data toggle.
+    // If disabled, stall does nothing. Checked once: a racing toggle can land on DISABLED.
     let reg = T::regs().epr(ep_addr.index() as _);
+    let r = reg.read();
+    let stat = match ep_addr.direction() {
+        Direction::In => r.stat_tx(),
+        Direction::Out => r.stat_rx(),
+    };
+    if !matches!(r.ep_type(), EpType::BULK | EpType::INTERRUPT) || stat == Stat::DISABLED {
+        return;
+    }
     match ep_addr.direction() {
         Direction::In => {
             loop {
                 let r = reg.read();
-                match r.stat_tx() {
-                    Stat::DISABLED => break, // if disabled, stall does nothing.
-                    Stat::STALL => break,    // done!
-                    _ => {
-                        let want_stat = match stalled {
-                            false => Stat::NAK,
-                            true => Stat::STALL,
-                        };
-                        let mut w = invariant(r);
-                        w.set_stat_tx(Stat::from_bits(r.stat_tx().to_bits() ^ want_stat.to_bits()));
-                        reg.write_value(w);
-                    }
+                let stat = r.stat_tx();
+                let want_stat = match (stalled, stat) {
+                    (true, _) => Stat::STALL,
+                    (false, Stat::STALL) => Stat::NAK,
+                    (false, stat) => stat,
+                };
+                let reset_dtog = !stalled && r.dtog_tx();
+                if stat == want_stat && !reset_dtog {
+                    break;
                 }
+                let mut w = invariant(r);
+                w.set_stat_tx(Stat::from_bits(stat.to_bits() ^ want_stat.to_bits()));
+                w.set_dtog_tx(reset_dtog);
+                reg.write_value(w);
             }
             EP_IN_WAKERS[ep_addr.index()].wake();
         }
         Direction::Out => {
             loop {
                 let r = reg.read();
-                match r.stat_rx() {
-                    Stat::DISABLED => break, // if disabled, stall does nothing.
-                    Stat::STALL => break,    // done!
-                    _ => {
-                        let want_stat = match stalled {
-                            false => Stat::VALID,
-                            true => Stat::STALL,
-                        };
-                        let mut w = invariant(r);
-                        w.set_stat_rx(Stat::from_bits(r.stat_rx().to_bits() ^ want_stat.to_bits()));
-                        reg.write_value(w);
-                    }
+                let stat = r.stat_rx();
+                let want_stat = match (stalled, stat) {
+                    (true, _) => Stat::STALL,
+                    (false, Stat::STALL) => Stat::VALID,
+                    (false, stat) => stat,
+                };
+                let reset_dtog = !stalled && r.dtog_rx();
+                if stat == want_stat && !reset_dtog {
+                    break;
                 }
+                let mut w = invariant(r);
+                w.set_stat_rx(Stat::from_bits(stat.to_bits() ^ want_stat.to_bits()));
+                w.set_dtog_rx(reset_dtog);
+                reg.write_value(w);
             }
             EP_OUT_WAKERS[ep_addr.index()].wake();
         }
