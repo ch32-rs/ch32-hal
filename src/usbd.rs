@@ -6,7 +6,7 @@
 
 use core::future::poll_fn;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use core::task::Poll;
 
 use embassy_sync::waitqueue::AtomicWaker;
@@ -82,6 +82,8 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
             let index = istr.ep_id() as usize;
             let mut epr = regs.epr(index).read();
             if epr.ctr_rx() {
+                // The next OUT to this endpoint overwrites COUNT_RX, even when NAKed.
+                EP_RX_COUNT[index].store(btable::read_out_len::<T>(index) & 0x3FF, Ordering::Release);
                 if index == 0 && epr.setup() {
                     EP0_SETUP.store(true, Ordering::Relaxed);
                     // CH32FV2x_V3xRM v2.5 Page 356:
@@ -127,6 +129,7 @@ static BUS_WAKER: AtomicWaker = NEW_AW;
 static EP0_SETUP: AtomicBool = AtomicBool::new(false);
 static EP_IN_WAKERS: [AtomicWaker; EP_COUNT] = [NEW_AW; EP_COUNT];
 static EP_OUT_WAKERS: [AtomicWaker; EP_COUNT] = [NEW_AW; EP_COUNT];
+static EP_RX_COUNT: [AtomicU16; EP_COUNT] = [const { AtomicU16::new(0) }; EP_COUNT];
 static IRQ_RESET: AtomicBool = AtomicBool::new(false);
 static IRQ_SUSPEND: AtomicBool = AtomicBool::new(false);
 static IRQ_RESUME: AtomicBool = AtomicBool::new(false);
@@ -703,7 +706,7 @@ impl<'d, T: Instance, D> Endpoint<'d, T, D> {
 
     fn read_data(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
         let index = self.info.addr.index();
-        let rx_len = btable::read_out_len::<T>(index) as usize & 0x3FF;
+        let rx_len = EP_RX_COUNT[index].load(Ordering::Acquire) as usize;
         if rx_len > buf.len() {
             return Err(EndpointError::BufferOverflow);
         }
@@ -776,8 +779,10 @@ impl<'d, T: Instance> driver::EndpointOut for Endpoint<'d, T, Out> {
         let stat = poll_fn(|cx| {
             EP_OUT_WAKERS[index].register(cx.waker());
             let regs = T::regs();
-            let stat = regs.epr(index).read().stat_rx();
-            if matches!(stat, Stat::NAK | Stat::DISABLED) {
+            let epr = regs.epr(index).read();
+            let stat = epr.stat_rx();
+            // wait for the interrupt to store the length
+            if stat == Stat::DISABLED || (stat == Stat::NAK && !epr.ctr_rx()) {
                 Poll::Ready(stat)
             } else {
                 Poll::Pending
@@ -916,7 +921,9 @@ impl<'d, T: Instance> driver::ControlPipe for ControlPipe<'d, T> {
         poll_fn(|cx| {
             EP_OUT_WAKERS[0].register(cx.waker());
             let regs = T::regs();
-            if regs.epr(0).read().stat_rx() == Stat::NAK {
+            let epr = regs.epr(0).read();
+            // wait for the interrupt to store the length
+            if epr.stat_rx() == Stat::NAK && !epr.ctr_rx() {
                 Poll::Ready(())
             } else {
                 Poll::Pending
