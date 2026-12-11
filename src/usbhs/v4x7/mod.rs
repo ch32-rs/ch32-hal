@@ -500,6 +500,14 @@ impl<T: Instance> Drop for Bus<'_, T> {
     }
 }
 
+/// The outcome of checking the pending bus events in `Bus::poll`.
+enum BusState {
+    Event(Event),
+    /// A bus reset is pending until the next SOF.
+    WaitingForSof,
+    Idle,
+}
+
 impl<T: Instance> embassy_usb_driver::Bus for Bus<'_, T> {
     async fn enable(&mut self) {
         self.power_on();
@@ -512,11 +520,11 @@ impl<T: Instance> embassy_usb_driver::Bus for Bus<'_, T> {
     async fn poll(&mut self) -> Event {
         poll_fn(|context| {
             T::state().bus_waker.register(context.waker());
-            let event = T::state().inner.lock(|inner| {
+            let state = T::state().inner.lock(|inner| {
                 let mut inner = inner.borrow_mut();
                 if inner.events & POWER != 0 {
                     inner.events &= !POWER;
-                    return Some(Event::PowerDetected);
+                    return BusState::Event(Event::PowerDetected);
                 }
                 if inner.events & RESET != 0 {
                     let speed = if self.config.speed == Speed::High {
@@ -528,7 +536,7 @@ impl<T: Instance> embassy_usb_driver::Bus for Bus<'_, T> {
                             _ => {
                                 self.reset_frame.get_or_insert(frame);
                                 context.waker().wake_by_ref();
-                                return None;
+                                return BusState::WaitingForSof;
                             }
                         }
                         self.reset_frame = None;
@@ -541,21 +549,21 @@ impl<T: Instance> embassy_usb_driver::Bus for Bus<'_, T> {
                         Speed::Full
                     };
                     inner.events &= !RESET;
-                    return Some(Event::Reset(speed));
+                    return BusState::Event(Event::Reset(speed));
                 }
                 for (flag, event) in [(SUSPEND, Event::Suspend), (RESUME, Event::Resume)] {
                     if inner.events & flag != 0 {
                         inner.events &= !flag;
-                        return Some(event);
+                        return BusState::Event(event);
                     }
                 }
-                None
+                BusState::Idle
             });
-            match event {
-                Some(event) => Poll::Ready(event),
+            match state {
+                BusState::Event(event) => Poll::Ready(event),
                 // A bus event goes first: it makes a SETUP received before it stale.
-                None if self.reset_frame.is_some() => Poll::Pending,
-                None => self.control.poll_setup(context).map(Event::Setup),
+                BusState::WaitingForSof => Poll::Pending,
+                BusState::Idle => self.control.poll_setup(context).map(Event::Setup),
             }
         })
         .await
