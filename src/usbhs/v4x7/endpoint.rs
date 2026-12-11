@@ -8,6 +8,29 @@ use super::{
     is_endpoint_enabled, is_endpoint_stalled, set_endpoint_stalled, slot, Instance, Registers, ACK, NAK, PRESERVE_FLAGS,
 };
 
+/// What a packet transfer belongs to, which decides what ends it early.
+#[derive(Clone, Copy)]
+pub(super) enum TransferScope {
+    /// A data endpoint, ended when the endpoint is disabled or reconfigured.
+    Data,
+    /// The control transfer started at `generation` of endpoint 0, also ended by a suspend.
+    Control { generation: u32 },
+}
+
+impl TransferScope {
+    fn is_control(self) -> bool {
+        matches!(self, Self::Control { .. })
+    }
+
+    /// The pinned endpoint generation, or `None` to pin it on the first poll.
+    fn generation(self) -> Option<u32> {
+        match self {
+            Self::Data => None,
+            Self::Control { generation } => Some(generation),
+        }
+    }
+}
+
 pub struct Endpoint<'d, T: Instance, const IN: bool> {
     info: EndpointInfo,
     _lifetime: PhantomData<&'d mut T>,
@@ -61,17 +84,17 @@ impl<T: Instance> embassy_usb_driver::EndpointOut for Endpoint<'_, T, false> {
         let index = self.info.addr.index();
         if self.info.ep_type == EndpointType::Isochronous {
             // One packet per service interval, never merged with the next one.
-            return read_packet::<T>(index, buffer, None).await;
+            return read_packet::<T>(index, buffer, TransferScope::Data).await;
         }
 
         if buffer.is_empty() {
-            return read_packet::<T>(index, &mut [], None).await;
+            return read_packet::<T>(index, &mut [], TransferScope::Data).await;
         }
 
         let max_packet_size = self.info.max_packet_size as usize;
         let mut total = 0;
         for chunk in buffer.chunks_mut(max_packet_size) {
-            let n = read_packet::<T>(index, chunk, None).await?;
+            let n = read_packet::<T>(index, chunk, TransferScope::Data).await?;
             total += n;
             if n < max_packet_size {
                 break;
@@ -91,11 +114,11 @@ impl<T: Instance> embassy_usb_driver::EndpointIn for Endpoint<'_, T, true> {
             if buffer.len() > max_packet_size {
                 return Err(EndpointError::BufferOverflow);
             }
-            return write_packet::<T>(index, buffer, None).await;
+            return write_packet::<T>(index, buffer, TransferScope::Data).await;
         }
 
         for packet in crate::usb::in_packets(buffer, max_packet_size, needs_zlp) {
-            write_packet::<T>(index, packet, None).await?;
+            write_packet::<T>(index, packet, TransferScope::Data).await?;
         }
 
         Ok(())
@@ -105,9 +128,9 @@ impl<T: Instance> embassy_usb_driver::EndpointIn for Endpoint<'_, T, true> {
 pub(super) async fn read_packet<T: Instance>(
     index: usize,
     buffer: &mut [u8],
-    expected_generation: Option<u32>,
+    scope: TransferScope,
 ) -> Result<usize, EndpointError> {
-    let mut generation = expected_generation;
+    let mut generation = scope.generation();
     poll_fn(|context| {
         T::state().endpoint_wakers[slot(index, false)].register(context.waker());
         T::state().inner.lock(|inner| {
@@ -116,7 +139,7 @@ pub(super) async fn read_packet<T: Instance>(
                 return Poll::Ready(Err(EndpointError::Disabled));
             }
             // a suspend ends a control transfer too
-            if expected_generation.is_some() && inner.suspended {
+            if scope.is_control() && inner.suspended {
                 return Poll::Ready(Err(EndpointError::Disabled));
             }
             let endpoint = &mut inner.endpoints[slot(index, false)];
@@ -164,9 +187,9 @@ pub(super) async fn read_packet<T: Instance>(
 pub(super) async fn write_packet<T: Instance>(
     index: usize,
     buffer: &[u8],
-    expected_generation: Option<u32>,
+    scope: TransferScope,
 ) -> Result<(), EndpointError> {
-    let mut generation = expected_generation;
+    let mut generation = scope.generation();
     let mut submitted = false;
     poll_fn(|context| {
         T::state().endpoint_wakers[slot(index, true)].register(context.waker());
@@ -175,7 +198,7 @@ pub(super) async fn write_packet<T: Instance>(
             if !inner.powered {
                 return Poll::Ready(Err(EndpointError::Disabled));
             }
-            if expected_generation.is_some() && inner.suspended {
+            if scope.is_control() && inner.suspended {
                 return Poll::Ready(Err(EndpointError::Disabled));
             }
             let endpoint = &mut inner.endpoints[slot(index, true)];

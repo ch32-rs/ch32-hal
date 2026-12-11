@@ -3,7 +3,7 @@ use core::task::{Context, Poll};
 
 use embassy_usb_driver::{EndpointDisabledError, EndpointError};
 
-use super::endpoint::{read_packet, write_packet};
+use super::endpoint::{read_packet, write_packet, TransferScope};
 use super::{Instance, Registers, ACK, PRESERVE_FLAGS, STALL};
 
 /// The control pipe, which `Bus` drives with its `control_*` methods.
@@ -19,6 +19,12 @@ impl<T: Instance> ControlPipe<'_, T> {
             max_packet_size,
             generation: 0,
             _lifetime: PhantomData,
+        }
+    }
+
+    fn scope(&self) -> TransferScope {
+        TransferScope::Control {
+            generation: self.generation,
         }
     }
 
@@ -47,7 +53,7 @@ impl<T: Instance> ControlPipe<'_, T> {
 
     async fn status_in(&mut self) -> Result<(), EndpointError> {
         self.prepare(true, true)?;
-        write_packet::<T>(0, &[], Some(self.generation)).await
+        write_packet::<T>(0, &[], self.scope()).await
     }
 }
 
@@ -76,7 +82,7 @@ impl<T: Instance> ControlPipe<'_, T> {
 
     async fn data_out(&mut self, buffer: &mut [u8], first: bool) -> Result<usize, EndpointError> {
         self.prepare(false, first)?;
-        read_packet::<T>(0, buffer, Some(self.generation)).await
+        read_packet::<T>(0, buffer, self.scope()).await
     }
 
     async fn data_in(&mut self, data: &[u8], first: bool, last: bool) -> Result<(), EndpointError> {
@@ -87,9 +93,9 @@ impl<T: Instance> ControlPipe<'_, T> {
         if last {
             self.prepare(false, true)?;
         }
-        write_packet::<T>(0, data, Some(self.generation)).await?;
+        write_packet::<T>(0, data, self.scope()).await?;
         if last {
-            read_packet::<T>(0, &mut [], Some(self.generation)).await?;
+            read_packet::<T>(0, &mut [], self.scope()).await?;
         }
         Ok(())
     }
