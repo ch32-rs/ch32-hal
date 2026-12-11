@@ -64,13 +64,16 @@ impl<T: Instance> embassy_usb_driver::EndpointOut for Endpoint<'_, T, false> {
             return read_packet::<T>(index, buffer, None).await;
         }
 
-        let max_packet_size = usize::from(self.info.max_packet_size);
+        if buffer.is_empty() {
+            return read_packet::<T>(index, &mut [], None).await;
+        }
+
+        let max_packet_size = self.info.max_packet_size as usize;
         let mut total = 0;
-        loop {
-            let chunk_len = (buffer.len() - total).min(max_packet_size);
-            let n = read_packet::<T>(index, &mut buffer[total..total + chunk_len], None).await?;
+        for chunk in buffer.chunks_mut(max_packet_size) {
+            let n = read_packet::<T>(index, chunk, None).await?;
             total += n;
-            if n < max_packet_size || total == buffer.len() {
+            if n < max_packet_size {
                 break;
             }
         }

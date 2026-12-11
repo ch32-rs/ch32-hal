@@ -887,13 +887,16 @@ impl<'d, T: Instance> driver::EndpointOut for Endpoint<'d, T, Out> {
             return self.read_packet(buf).await;
         }
 
+        if buf.is_empty() {
+            return self.read_packet(&mut []).await;
+        }
+
         let max_packet_size = self.info.max_packet_size as usize;
         let mut total = 0;
-        loop {
-            let chunk_len = (buf.len() - total).min(max_packet_size);
-            let n = self.read_packet(&mut buf[total..total + chunk_len]).await?;
+        for chunk in buf.chunks_mut(max_packet_size) {
+            let n = self.read_packet(chunk).await?;
             total += n;
-            if n < max_packet_size || total == buf.len() {
+            if n < max_packet_size {
                 break;
             }
         }
@@ -1131,32 +1134,32 @@ impl<'d, T: Instance> ControlPipe<'d, T> {
     }
 
     async fn data_out_transfer(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
-        let max_packet_size = usize::from(self.max_packet_size);
+        if buf.len() == 0 {
+            return self.data_out_packet(&mut [], true, true).await;
+        }
+
         let mut total = 0;
-        let mut first = true;
-        loop {
-            let chunk = &mut buf[total..];
-            let chunk_len = chunk.len().min(max_packet_size);
-            let last = chunk.len() == chunk_len;
-            let rx_len = self.data_out_packet(&mut chunk[..chunk_len], first, last).await?;
+        let mut chunks = buf.chunks_mut(self.max_packet_size as usize).enumerate().peekable();
+        while let Some((i, chunk)) = chunks.next() {
+            let last = chunks.peek().is_none();
+            let rx_len = self.data_out_packet(chunk, i == 0, last).await?;
             total += rx_len;
-            first = false;
-            if rx_len < chunk_len || last {
-                if !last {
-                    // The host ended the data stage early: prepare for the status stage.
-                    let regs = T::regs();
-                    let epr = regs.epr(0).read();
-                    regs.epr(0).write(|w| {
-                        w.set_ep_type(EpType::CONTROL);
-                        w.set_stat_rx(Stat::from_bits(epr.stat_rx().to_bits() ^ Stat::STALL.to_bits()));
-                        w.set_stat_tx(Stat::from_bits(epr.stat_tx().to_bits() ^ Stat::NAK.to_bits()));
-                        w.set_ctr_rx(true); // don't clear
-                        w.set_ctr_tx(true); // don't clear
-                    });
-                }
+
+            if !last && rx_len < chunk.len() {
+                // The host ended the data stage early: prepare for the status stage.
+                let regs = T::regs();
+                let epr = regs.epr(0).read();
+                regs.epr(0).write(|w| {
+                    w.set_ep_type(EpType::CONTROL);
+                    w.set_stat_rx(Stat::from_bits(epr.stat_rx().to_bits() ^ Stat::STALL.to_bits()));
+                    w.set_stat_tx(Stat::from_bits(epr.stat_tx().to_bits() ^ Stat::NAK.to_bits()));
+                    w.set_ctr_rx(true); // don't clear
+                    w.set_ctr_tx(true); // don't clear
+                });
                 break;
             }
         }
+
         Ok(total)
     }
 

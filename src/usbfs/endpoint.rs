@@ -195,13 +195,16 @@ impl<'d, T: Instance, const SIZE: usize> Endpoint<'d, T, Out, SIZE> {
 
 impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointOut for Endpoint<'d, T, Out, SIZE> {
     async fn read_transfer(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
-        let max_packet_size = usize::from(self.info.max_packet_size);
+        if buf.is_empty() {
+            return self.read_packet(&mut []).await;
+        }
+
+        let max_packet_size = self.info.max_packet_size as usize;
         let mut total = 0;
-        loop {
-            let chunk_len = (buf.len() - total).min(max_packet_size);
-            let n = self.read_packet(&mut buf[total..total + chunk_len]).await?;
+        for chunk in buf.chunks_mut(max_packet_size) {
+            let n = self.read_packet(chunk).await?;
             total += n;
-            if n < max_packet_size || total == buf.len() {
+            if n < max_packet_size {
                 break;
             }
         }
@@ -438,17 +441,16 @@ impl<'d, T: Instance, const SIZE: usize> ControlPipe<'d, T, SIZE> {
     }
 
     pub(crate) async fn data_out_transfer(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
-        let max_packet_size = self.max_packet_size();
+        if buf.len() == 0 {
+            return self.data_out(&mut [], true).await;
+        }
+
         let mut total = 0;
-        let mut first = true;
-        loop {
-            let chunk = &mut buf[total..];
-            let chunk_len = chunk.len().min(max_packet_size);
-            let n = self.data_out(&mut chunk[..chunk_len], first).await?;
+        for (i, chunk) in buf.chunks_mut(self.max_packet_size()).enumerate() {
+            let n = self.data_out(chunk, i == 0).await?;
             total += n;
-            first = false;
-            let last = chunk.len() == chunk_len;
-            if n < chunk_len || last {
+
+            if n < chunk.len() {
                 break;
             }
         }

@@ -154,13 +154,16 @@ impl<'d, T: Instance, const SIZE: usize> EndpointOut for Endpoint<'d, T, Out, SI
             return self.read_packet(buf).await;
         }
 
+        if buf.is_empty() {
+            return self.read_packet(&mut []).await;
+        }
+
         let max_packet_size = self.info.max_packet_size as usize;
         let mut total = 0;
-        loop {
-            let chunk_len = (buf.len() - total).min(max_packet_size);
-            let n = self.read_packet(&mut buf[total..total + chunk_len]).await?;
+        for chunk in buf.chunks_mut(max_packet_size) {
+            let n = self.read_packet(chunk).await?;
             total += n;
-            if n < max_packet_size || total == buf.len() {
+            if n < max_packet_size {
                 break;
             }
         }
