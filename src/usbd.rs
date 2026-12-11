@@ -12,8 +12,8 @@ use core::task::{Context, Poll};
 use embassy_sync::waitqueue::AtomicWaker;
 use embassy_usb_driver as driver;
 use embassy_usb_driver::{
-    Direction, EndpointAddress, EndpointAllocError, EndpointConfig, EndpointDisabledError, EndpointError,
-    EndpointInfo, EndpointInterval, EndpointType, Event, Unsupported,
+    Direction, EndpointAddress, EndpointAllocError, EndpointConfig, EndpointDisabledError, EndpointError, EndpointInfo,
+    EndpointInterval, EndpointType, Event, Unsupported,
 };
 
 use crate::gpio::Speed;
@@ -940,22 +940,20 @@ impl<'d, T: Instance> Endpoint<'d, T, In> {
 impl<'d, T: Instance> driver::EndpointIn for Endpoint<'d, T, In> {
     async fn write_transfer(&mut self, buf: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
         let max_packet_size = self.info.max_packet_size as usize;
+
         if self.info.ep_type == EndpointType::Isochronous {
             // One packet per service interval, which `buf` must fit in. `needs_zlp` doesn't apply.
             if buf.len() > max_packet_size {
                 return Err(EndpointError::BufferOverflow);
             }
+
             return Ok(self.write_packet(buf).await?);
         }
-        if buf.is_empty() {
-            return Ok(self.write_packet(&[]).await?);
+
+        for packet in crate::usb::in_packets(buf, max_packet_size, needs_zlp) {
+            self.write_packet(packet).await?;
         }
-        for chunk in buf.chunks(max_packet_size) {
-            self.write_packet(chunk).await?;
-        }
-        if needs_zlp && buf.len() % max_packet_size == 0 {
-            self.write_packet(&[]).await?;
-        }
+
         Ok(())
     }
 }
@@ -1163,21 +1161,15 @@ impl<'d, T: Instance> ControlPipe<'d, T> {
     }
 
     async fn data_in_transfer(&mut self, data: &[u8], needs_zlp: bool) -> Result<(), EndpointDisabledError> {
-        if data.is_empty() {
-            return self.data_in_packet(&[], true, true).await;
-        }
-        let max_packet_size = usize::from(self.max_packet_size);
-        let mut packets = data.len().div_ceil(max_packet_size);
-        if needs_zlp && data.len() % max_packet_size == 0 {
-            packets += 1;
+        let max_packet_size = self.max_packet_size as usize;
+
+        let mut packets = crate::usb::in_packets(data, max_packet_size, needs_zlp)
+            .enumerate()
+            .peekable();
+        while let Some((i, chunk)) = packets.next() {
+            self.data_in_packet(chunk, i == 0, packets.peek().is_none()).await?;
         }
 
-        let mut chunks = data.chunks(max_packet_size);
-        for i in 0..packets {
-            // Past the end of `data`, the ZLP.
-            let chunk = chunks.next().unwrap_or(&[]);
-            self.data_in_packet(chunk, i == 0, i == packets - 1).await?;
-        }
         Ok(())
     }
 

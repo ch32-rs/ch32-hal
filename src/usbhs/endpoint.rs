@@ -221,22 +221,20 @@ impl<'d, T: Instance, const SIZE: usize> Endpoint<'d, T, In, SIZE> {
 impl<'d, T: Instance, const SIZE: usize> EndpointIn for Endpoint<'d, T, In, SIZE> {
     async fn write_transfer(&mut self, buf: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
         let max_packet_size = self.info.max_packet_size as usize;
+
         if self.info.ep_type == EndpointType::Isochronous {
             // One packet per service interval, which `buf` must fit in. `needs_zlp` doesn't apply.
             if buf.len() > max_packet_size {
                 return Err(EndpointError::BufferOverflow);
             }
+
             return Ok(self.write_packet(buf).await?);
         }
-        if buf.is_empty() {
-            return Ok(self.write_packet(&[]).await?);
+
+        for packet in crate::usb::in_packets(buf, max_packet_size, needs_zlp) {
+            self.write_packet(packet).await?;
         }
-        for chunk in buf.chunks(max_packet_size) {
-            self.write_packet(chunk).await?;
-        }
-        if needs_zlp && buf.len() % max_packet_size == 0 {
-            self.write_packet(&[]).await?;
-        }
+
         Ok(())
     }
 }

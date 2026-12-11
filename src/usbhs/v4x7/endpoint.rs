@@ -81,7 +81,8 @@ impl<T: Instance> embassy_usb_driver::EndpointOut for Endpoint<'_, T, false> {
 impl<T: Instance> embassy_usb_driver::EndpointIn for Endpoint<'_, T, true> {
     async fn write_transfer(&mut self, buffer: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
         let index = self.info.addr.index();
-        let max_packet_size = usize::from(self.info.max_packet_size);
+        let max_packet_size = self.info.max_packet_size as usize;
+
         if self.info.ep_type == EndpointType::Isochronous {
             // One packet per service interval, which `buffer` must fit in. `needs_zlp` doesn't apply.
             if buffer.len() > max_packet_size {
@@ -89,15 +90,11 @@ impl<T: Instance> embassy_usb_driver::EndpointIn for Endpoint<'_, T, true> {
             }
             return write_packet::<T>(index, buffer, None).await;
         }
-        if buffer.is_empty() {
-            return write_packet::<T>(index, &[], None).await;
+
+        for packet in crate::usb::in_packets(buffer, max_packet_size, needs_zlp) {
+            write_packet::<T>(index, packet, None).await?;
         }
-        for chunk in buffer.chunks(max_packet_size) {
-            write_packet::<T>(index, chunk, None).await?;
-        }
-        if needs_zlp && buffer.len() % max_packet_size == 0 {
-            write_packet::<T>(index, &[], None).await?;
-        }
+
         Ok(())
     }
 }

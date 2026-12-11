@@ -131,18 +131,13 @@ impl<T: Instance> ControlPipe<'_, T> {
     }
 
     pub(super) async fn data_in_transfer(&mut self, data: &[u8], needs_zlp: bool) -> Result<(), EndpointDisabledError> {
-        let mut packets = data.len().div_ceil(EP0_SIZE).max(1);
-        if needs_zlp && !data.is_empty() && data.len() % EP0_SIZE == 0 {
-            packets += 1;
-        }
-        let mut chunks = data.chunks(EP0_SIZE);
-        for i in 0..packets {
-            // Past the end of `data`, the ZLP.
-            let chunk = chunks.next().unwrap_or(&[]);
-            self.data_in(chunk, i == 0, i == packets - 1)
+        let mut packets = crate::usb::in_packets(data, EP0_SIZE, needs_zlp).enumerate().peekable();
+        while let Some((i, chunk)) = packets.next() {
+            self.data_in(chunk, i == 0, packets.peek().is_none())
                 .await
                 .map_err(|_| EndpointDisabledError)?;
         }
+
         Ok(())
     }
 
