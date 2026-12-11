@@ -291,13 +291,35 @@ fn timing(input: Hertz, frequency: Hertz, duty: Duty) -> Timing {
     }
 }
 
+/// Paired TX and RX DMA channels for an async I2C driver.
+struct DmaChannels<'d> {
+    tx: ChannelAndRequest<'d>,
+    rx: ChannelAndRequest<'d>,
+}
+
+impl<'d> DmaChannels<'d> {
+    fn new<T: Instance>(tx: Peri<'d, impl TxDma<T>>, rx: Peri<'d, impl RxDma<T>>) -> Self {
+        let tx_request = tx.request();
+        let rx_request = rx.request();
+        Self {
+            tx: ChannelAndRequest {
+                channel: tx.into(),
+                request: tx_request,
+            },
+            rx: ChannelAndRequest {
+                channel: rx.into(),
+                request: rx_request,
+            },
+        }
+    }
+}
+
 /// I2C driver.
 ///
 /// Without the `embassy` feature, operations have no timeout and may wait
 /// indefinitely if the bus or peripheral does not make progress.
 pub struct I2c<'d, T: Instance, M: Mode, O: OperatingMode = Master> {
-    tx_dma: Option<ChannelAndRequest<'d>>,
-    rx_dma: Option<ChannelAndRequest<'d>>,
+    dma: Option<DmaChannels<'d>>,
     #[cfg(feature = "embassy")]
     timeout: embassy_time::Duration,
     pins: I2cPins<'d, T>,
@@ -376,6 +398,15 @@ impl<'d, T: Instance> I2c<'d, T, Async, Master> {
         Ok(())
     }
 
+    fn enable_interrupts() {
+        use crate::interrupt::typelevel::Interrupt;
+
+        T::EventInterrupt::unpend();
+        T::ErrorInterrupt::unpend();
+        unsafe { T::EventInterrupt::enable() };
+        unsafe { T::ErrorInterrupt::enable() };
+    }
+
     /// Create a new I2C driver.
     pub fn new<#[cfg(not(afio_h4))] const REMAP: u8>(
         peri: Peri<'d, T>,
@@ -389,7 +420,9 @@ impl<'d, T: Instance> I2c<'d, T, Async, Master> {
         freq: Hertz,
         config: Config,
     ) -> Self {
-        Self::new_inner(peri, scl, sda, new_dma!(tx_dma), new_dma!(rx_dma), freq, config)
+        let this = Self::new_inner(peri, scl, sda, Some(DmaChannels::new(tx_dma, rx_dma)), freq, config);
+        Self::enable_interrupts();
+        this
     }
 }
 
@@ -402,7 +435,7 @@ impl<'d, T: Instance> I2c<'d, T, Blocking, Master> {
         freq: Hertz,
         config: Config,
     ) -> Self {
-        Self::new_inner(peri, scl, sda, None, None, freq, config)
+        Self::new_inner(peri, scl, sda, None, freq, config)
     }
 }
 
@@ -412,8 +445,7 @@ impl<'d, T: Instance, M: Mode> I2c<'d, T, M, Master> {
         _peri: Peri<'d, T>,
         scl: Peri<'d, if_remap!(impl SclPin<T, REMAP>)>,
         sda: Peri<'d, if_remap!(impl SdaPin<T, REMAP>)>,
-        tx_dma: Option<ChannelAndRequest<'d>>,
-        rx_dma: Option<ChannelAndRequest<'d>>,
+        dma: Option<DmaChannels<'d>>,
         freq: Hertz,
         config: Config,
     ) -> Self {
@@ -434,8 +466,7 @@ impl<'d, T: Instance, M: Mode> I2c<'d, T, M, Master> {
         set_as_af!(sda, af);
 
         let mut this = Self {
-            tx_dma,
-            rx_dma,
+            dma,
             #[cfg(feature = "embassy")]
             timeout: config.timeout,
             pins: I2cPins {
@@ -449,10 +480,6 @@ impl<'d, T: Instance, M: Mode> I2c<'d, T, M, Master> {
         this.init(timing);
         T::EventInterrupt::unpend();
         T::ErrorInterrupt::unpend();
-        if this.tx_dma.is_some() {
-            unsafe { T::EventInterrupt::enable() };
-            unsafe { T::ErrorInterrupt::enable() };
-        }
 
         this
     }
@@ -1073,12 +1100,8 @@ impl<'d, T: Instance> I2c<'d, T, Async, Master> {
             let _ = regs.star2().read();
         }
         if !write.is_empty() {
-            let transfer = unsafe {
-                self.tx_dma
-                    .as_mut()
-                    .unwrap()
-                    .write(write, regs.datar().as_ptr().cast(), Default::default())
-            };
+            let dma = self.dma.as_mut().expect("async master I2C always has DMA");
+            let transfer = unsafe { dma.tx.write(write, regs.datar().as_ptr().cast(), Default::default()) };
             regs.ctlr2().modify(|w| w.set_dmaen(true));
             if let Either::First(error) = select(Self::wait_error(), transfer).await {
                 return Err(error);
@@ -1163,12 +1186,8 @@ impl<'d, T: Instance> I2c<'d, T, Async, Master> {
             let count = prefix.min(buffer.len());
             let (dma_buffer, tail_buffer) = buffer.split_at_mut(count);
             if count != 0 {
-                let transfer = unsafe {
-                    self.rx_dma
-                        .as_mut()
-                        .unwrap()
-                        .read(regs.datar().as_ptr().cast(), dma_buffer, Default::default())
-                };
+                let dma = self.dma.as_mut().expect("async master I2C always has DMA");
+                let transfer = unsafe { dma.rx.read(regs.datar().as_ptr().cast(), dma_buffer, Default::default()) };
                 regs.ctlr2().modify(|w| w.set_dmaen(true));
                 if let Either::First(error) = select(Self::wait_error(), transfer).await {
                     return Err(error);
