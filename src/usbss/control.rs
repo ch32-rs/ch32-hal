@@ -96,7 +96,7 @@ impl<T: Instance> ControlPipe<'_, T> {
         })
     }
 
-    async fn data_out(&mut self, buffer: &mut [u8], _first: bool, _last: bool) -> Result<usize, EndpointError> {
+    async fn data_out(&mut self, buffer: &mut [u8]) -> Result<usize, EndpointError> {
         self.stage(false, buffer, |inner| inner.regs.ep0_rx_ready()).await
     }
 
@@ -117,14 +117,12 @@ impl<T: Instance> ControlPipe<'_, T> {
 
     pub(super) async fn data_out_transfer(&mut self, buffer: &mut [u8]) -> Result<usize, EndpointError> {
         let mut total = 0;
-        let mut first = true;
         loop {
             let chunk = &mut buffer[total..];
             let chunk_len = chunk.len().min(EP0_SIZE);
-            let last = chunk.len() == chunk_len;
-            let n = self.data_out(&mut chunk[..chunk_len], first, last).await?;
+            let n = self.data_out(&mut chunk[..chunk_len]).await?;
             total += n;
-            first = false;
+            let last = chunk.len() == chunk_len;
             if n < chunk_len || last {
                 break;
             }

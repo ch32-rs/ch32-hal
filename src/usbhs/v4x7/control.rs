@@ -74,7 +74,7 @@ impl<T: Instance> ControlPipe<'_, T> {
         })
     }
 
-    async fn data_out(&mut self, buffer: &mut [u8], first: bool, _last: bool) -> Result<usize, EndpointError> {
+    async fn data_out(&mut self, buffer: &mut [u8], first: bool) -> Result<usize, EndpointError> {
         self.prepare(false, first)?;
         read_packet::<T>(0, buffer, Some(self.generation)).await
     }
@@ -101,10 +101,10 @@ impl<T: Instance> ControlPipe<'_, T> {
         loop {
             let chunk = &mut buffer[total..];
             let chunk_len = chunk.len().min(max_packet_size);
-            let last = chunk.len() == chunk_len;
-            let n = self.data_out(&mut chunk[..chunk_len], first, last).await?;
+            let n = self.data_out(&mut chunk[..chunk_len], first).await?;
             total += n;
             first = false;
+            let last = chunk.len() == chunk_len;
             if n < chunk_len || last {
                 break;
             }

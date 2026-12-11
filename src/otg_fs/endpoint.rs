@@ -448,7 +448,7 @@ impl<'d, T: Instance, const SIZE: usize> ControlPipe<'d, T, SIZE> {
         }
     }
 
-    async fn data_out(&mut self, buf: &mut [u8], first: bool, _last: bool) -> Result<usize, EndpointError> {
+    async fn data_out(&mut self, buf: &mut [u8], first: bool) -> Result<usize, EndpointError> {
         let regs = T::regs();
 
         if buf.len() > usize::from(self.max_packet_size) {
@@ -540,13 +540,14 @@ impl<'d, T: Instance, const SIZE: usize> ControlPipe<'d, T, SIZE> {
         let max_packet_size = self.max_packet_size();
         let mut total = 0;
         let mut first = true;
+
         loop {
             let chunk = &mut buf[total..];
             let chunk_len = chunk.len().min(max_packet_size);
-            let last = chunk.len() == chunk_len;
-            let n = self.data_out(&mut chunk[..chunk_len], first, last).await?;
+            let n = self.data_out(&mut chunk[..chunk_len], first).await?;
             total += n;
             first = false;
+            let last = chunk.len() == chunk_len;
             if n < chunk_len || last {
                 break;
             }
