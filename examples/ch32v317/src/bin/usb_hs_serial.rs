@@ -8,7 +8,7 @@ use ch32_hal::usb::EndpointDataBuffer512;
 use ch32_hal::usbhs::{Driver};
 use ch32_hal::{self as hal, bind_interrupts, peripherals, Config};
 use ch32_hal::usbhs::{InterruptHandler, WakeupInterruptHandler, Instance};
-use embassy_usb::{Builder, UsbDeviceSpeed};
+use embassy_usb::Builder;
 use embassy_usb::class::cdc_acm::device::{CdcAcmClass, Config as CdcAcmConfig, State};
 use embassy_usb::driver::EndpointError;
 
@@ -35,7 +35,6 @@ async fn main(_spawner: Spawner) {
     config.manufacturer = Some("Embassy");
     config.product = Some("USB-serial example");
     config.serial_number = Some("12345678");
-    config.max_speed = UsbDeviceSpeed::High;
 
     // Create embassy-usb DeviceBuilder using the driver and config.
     // It needs some buffers for building the descriptors.
@@ -83,7 +82,7 @@ impl From<EndpointError> for Disconnected {
     fn from(val: EndpointError) -> Self {
         match val {
             EndpointError::BufferOverflow => panic!("Buffer overflow"),
-            EndpointError::Disabled => Disconnected {},
+            _ => Disconnected {},
         }
     }
 }

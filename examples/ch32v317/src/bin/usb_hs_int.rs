@@ -93,9 +93,9 @@ async fn echo<O: EndpointOut, I: EndpointIn>(mut out: O, mut in_: I) {
     let mut buf = [0u8; EP_SIZE as usize];
     loop {
         out.wait_enabled().await;
-        match out.read(&mut buf).await {
+        match out.read_transfer(&mut buf).await {
             Ok(n) => {
-                let _ = in_.write(&buf[..n]).await;
+                let _ = in_.write_transfer(&buf[..n], false).await;
             }
             // disabled by a bus reset or a configuration change: wait for the host
             Err(EndpointError::Disabled) => {}

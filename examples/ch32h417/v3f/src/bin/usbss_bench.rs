@@ -26,7 +26,7 @@ use embassy_executor::Spawner;
 use embassy_time::Timer;
 use embassy_usb::control::{OutResponse, Request, RequestType};
 use embassy_usb::driver::{Endpoint, EndpointIn, EndpointOut};
-use embassy_usb::{Builder, EndpointOptions, Handler, UsbDeviceSpeed, UsbVersion};
+use embassy_usb::{Builder, EndpointOptions, Handler, UsbVersion};
 use panic_halt as _;
 
 bind_interrupts!(struct Irqs {
@@ -122,7 +122,6 @@ async fn main(spawner: Spawner) -> ! {
     usb_config.serial_number = Some("H4-USBSS");
     usb_config.max_power = 100;
     usb_config.bcd_usb = UsbVersion::Three;
-    usb_config.max_speed = UsbDeviceSpeed::Super;
     usb_config.max_packet_size_0 = 9;
     let mut builder = Builder::new(
         driver,

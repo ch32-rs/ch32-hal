@@ -1,16 +1,17 @@
 use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::sync::atomic::Ordering;
-use core::task::Poll;
+use core::task::{Context, Poll};
 
 use ch32_metapac::usbhs::vals::{EpRxResponse, EpTog, EpTxResponse};
-use embassy_usb_driver::EndpointError;
+use embassy_usb_driver::{EndpointDisabledError, EndpointError};
 
 use super::endpoint::Endpoint;
-use super::{setup_pending, take_setup, EpState, Instance, IN_STATE, OUT_STATE};
+use super::{control_aborted, take_setup, EpState, Instance, IN_STATE, OUT_STATE};
 use crate::usb::InOut;
 
-pub struct ControlPipe<'d, T: Instance, const SIZE: usize> {
+/// The control pipe, which `Bus` drives with its `control_*` methods.
+pub(crate) struct ControlPipe<'d, T: Instance, const SIZE: usize> {
     _phantom: PhantomData<&'d mut T>,
     ep0: Endpoint<'d, T, InOut, SIZE>,
 }
@@ -23,11 +24,11 @@ impl<'d, T: Instance, const SIZE: usize> ControlPipe<'d, T, SIZE> {
         }
     }
 
-    /// Runs the zero-length IN status stage. Returns false if a new setup packet replaced it.
+    /// Runs the zero-length IN status stage. Returns false if the control transfer was aborted.
     async fn status_in(&self) -> bool {
         let d = T::dregs();
 
-        if setup_pending() {
+        if control_aborted::<T>() {
             return false;
         }
         IN_STATE[0].ready.store(false, Ordering::Relaxed);
@@ -40,18 +41,18 @@ impl<'d, T: Instance, const SIZE: usize> ControlPipe<'d, T, SIZE> {
             });
         });
 
-        complete(&IN_STATE[0]).await.is_ok()
+        complete::<T>(&IN_STATE[0]).await.is_ok()
     }
 }
 
-/// Wait for the interrupt to complete an EP0 stage; a new setup packet aborts it.
-async fn complete(s: &EpState) -> Result<usize, EndpointError> {
+/// Wait for the interrupt to complete an EP0 stage; a new setup packet, bus reset or suspend aborts it.
+async fn complete<T: Instance>(s: &EpState) -> Result<usize, EndpointError> {
     poll_fn(|ctx| {
         s.waker.register(ctx.waker());
         if s.ready.load(Ordering::Acquire) {
             s.ready.store(false, Ordering::Relaxed);
             Poll::Ready(Ok(s.len.load(Ordering::Relaxed) as usize))
-        } else if setup_pending() {
+        } else if control_aborted::<T>() {
             Poll::Ready(Err(EndpointError::Disabled))
         } else {
             Poll::Pending
@@ -60,32 +61,27 @@ async fn complete(s: &EpState) -> Result<usize, EndpointError> {
     .await
 }
 
-impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::ControlPipe for ControlPipe<'d, T, SIZE> {
-    fn max_packet_size(&self) -> usize {
-        use embassy_usb_driver::Endpoint;
-
-        self.ep0.info().max_packet_size as usize
+impl<'d, T: Instance, const SIZE: usize> ControlPipe<'d, T, SIZE> {
+    pub(crate) fn max_packet_size(&self) -> usize {
+        self.ep0.data.max_packet_size as usize
     }
 
-    async fn setup(&mut self) -> [u8; 8] {
-        // the interrupt copied it and set EP0 to NAK both ways
-        poll_fn(|ctx| {
-            OUT_STATE[0].waker.register(ctx.waker());
-            match take_setup() {
-                Some(p) => Poll::Ready(p),
-                None => Poll::Pending,
-            }
-        })
-        .await
+    /// Takes a pending SETUP packet. The interrupt copied it and set EP0 to NAK both ways.
+    pub(crate) fn poll_setup(&mut self, ctx: &mut Context<'_>) -> Poll<[u8; 8]> {
+        OUT_STATE[0].waker.register(ctx.waker());
+        match take_setup() {
+            Some(p) => Poll::Ready(p),
+            None => Poll::Pending,
+        }
     }
 
-    async fn data_out(&mut self, buf: &mut [u8], first: bool, _last: bool) -> Result<usize, EndpointError> {
+    async fn data_out(&mut self, buf: &mut [u8], first: bool) -> Result<usize, EndpointError> {
         let d = T::dregs();
 
         if buf.len() > self.ep0.data.max_packet_size as usize {
             return Err(EndpointError::BufferOverflow);
         }
-        if setup_pending() {
+        if control_aborted::<T>() {
             return Err(EndpointError::Disabled);
         }
 
@@ -106,7 +102,7 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::ControlPipe for Con
             }
         });
 
-        let len = complete(&OUT_STATE[0]).await?;
+        let len = complete::<T>(&OUT_STATE[0]).await?;
         if len > buf.len() {
             return Err(EndpointError::BufferOverflow);
         }
@@ -120,7 +116,7 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::ControlPipe for Con
         if data.len() > self.ep0.data.max_packet_size as usize {
             return Err(EndpointError::BufferOverflow);
         }
-        if setup_pending() {
+        if control_aborted::<T>() {
             return Err(EndpointError::Disabled);
         }
 
@@ -149,10 +145,10 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::ControlPipe for Con
             }
         });
 
-        complete(&IN_STATE[0]).await?;
+        complete::<T>(&IN_STATE[0]).await?;
 
         if last {
-            if complete(&OUT_STATE[0]).await? != 0 {
+            if complete::<T>(&OUT_STATE[0]).await? != 0 {
                 error!("Expected 0 len OUT stage, found non-zero len, aborting");
                 return Err(EndpointError::BufferOverflow);
             }
@@ -160,12 +156,43 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::ControlPipe for Con
         Ok(())
     }
 
-    async fn accept(&mut self) {
+    pub(crate) async fn data_out_transfer(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
+        if buf.len() == 0 {
+            return self.data_out(&mut [], true).await;
+        }
+
+        let mut total = 0;
+        for (i, chunk) in buf.chunks_mut(self.max_packet_size()).enumerate() {
+            let n = self.data_out(chunk, i == 0).await?;
+            total += n;
+
+            if n < chunk.len() {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    pub(crate) async fn data_in_transfer(&mut self, data: &[u8], needs_zlp: bool) -> Result<(), EndpointDisabledError> {
+        let mut packets = crate::usb::in_packets(data, self.max_packet_size(), needs_zlp)
+            .enumerate()
+            .peekable();
+        while let Some((i, chunk)) = packets.next() {
+            // The only other error is a status stage with data, which aborts the request too.
+            self.data_in(chunk, i == 0, packets.peek().is_none())
+                .await
+                .map_err(|_| EndpointDisabledError)?;
+        }
+
+        Ok(())
+    }
+
+    pub(crate) async fn accept(&mut self) {
         // the host may send a new setup packet instead of the status stage: nothing left to do then
         let _ = self.status_in().await;
     }
 
-    async fn reject(&mut self) {
+    pub(crate) async fn reject(&mut self) {
         let d = T::dregs();
 
         critical_section::with(|_| {
@@ -176,7 +203,7 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::ControlPipe for Con
         });
     }
 
-    async fn accept_set_address(&mut self, addr: u8) {
+    pub(crate) async fn accept_set_address(&mut self, addr: u8) {
         trace!("accepting address: {}", addr);
         // USB 2.0 §9.4.6: the address changes only after the status stage completes.
         if self.status_in().await {

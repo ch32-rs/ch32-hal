@@ -4,7 +4,9 @@ use core::sync::atomic::Ordering;
 use core::task::Poll;
 
 use ch32_metapac::usbhs::vals::{EpRxResponse, EpTxResponse};
-use embassy_usb_driver::{Direction, EndpointError, EndpointIn, EndpointInfo, EndpointOut, EndpointType, Unsupported};
+use embassy_usb_driver::{
+    Direction, EndpointDisabledError, EndpointError, EndpointIn, EndpointInfo, EndpointOut, EndpointType,
+};
 
 use super::{is_endpoint_stalled, iso_in_enqueue, set_endpoint_stalled, state, EpState, Instance};
 use crate::usb::{Dir, EndpointData, In, Out};
@@ -47,7 +49,7 @@ impl<'d, T: Instance, D: Dir, const SIZE: usize> Endpoint<'d, T, D, SIZE> {
     async fn wait_enabled_internal(&mut self) {
         poll_fn(|ctx| {
             self.state().waker.register(ctx.waker());
-            if self.is_enabled() {
+            if self.enabled() {
                 Poll::Ready(())
             } else {
                 Poll::Pending
@@ -56,7 +58,7 @@ impl<'d, T: Instance, D: Dir, const SIZE: usize> Endpoint<'d, T, D, SIZE> {
         .await;
     }
 
-    fn is_enabled(&self) -> bool {
+    fn enabled(&self) -> bool {
         match self.info.addr.direction() {
             Direction::Out => T::dregs().ep_config().read().r_en(self.info.addr.index() - 1),
             Direction::In => T::dregs().ep_config().read().t_en(self.info.addr.index() - 1),
@@ -65,33 +67,32 @@ impl<'d, T: Instance, D: Dir, const SIZE: usize> Endpoint<'d, T, D, SIZE> {
 }
 
 impl<'d, T: Instance, D: Dir, const SIZE: usize> embassy_usb_driver::Endpoint for Endpoint<'d, T, D, SIZE> {
-    fn info(&self) -> &EndpointInfo {
-        &self.info
+    fn info(&self) -> EndpointInfo {
+        self.info
     }
 
     async fn wait_enabled(&mut self) {
         self.wait_enabled_internal().await
     }
 
-    fn set_stall(&mut self, stalled: bool) -> Result<(), Unsupported> {
+    async fn set_stalled(&mut self, stalled: bool) {
         set_endpoint_stalled::<T>(self.info.addr, stalled);
-        Ok(())
     }
 
-    fn is_stalled(&self) -> Result<bool, Unsupported> {
-        Ok(is_endpoint_stalled::<T>(self.info.addr))
+    fn is_stalled(&self) -> bool {
+        is_endpoint_stalled::<T>(self.info.addr)
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled()
     }
 }
 
-impl<'d, T: Instance, const SIZE: usize> EndpointOut for Endpoint<'d, T, Out, SIZE> {
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
-        if !self.is_enabled() {
+impl<'d, T: Instance, const SIZE: usize> Endpoint<'d, T, Out, SIZE> {
+    /// Receives one packet. A packet larger than `buf` is dropped with `BufferOverflow`.
+    async fn read_packet(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
+        if !self.enabled() {
             return Err(EndpointError::Disabled);
-        }
-        // The buffer must be at least as large as the endpoint's max_packet_size
-        // to avoid potential buffer overflow when receiving data
-        if buf.len() < self.data.max_packet_size as usize {
-            return Err(EndpointError::BufferOverflow);
         }
 
         let s = self.state();
@@ -101,7 +102,7 @@ impl<'d, T: Instance, const SIZE: usize> EndpointOut for Endpoint<'d, T, Out, SI
             // drain the ring the interrupt fills
             return poll_fn(|ctx| {
                 s.waker.register(ctx.waker());
-                if !self.is_enabled() {
+                if !self.enabled() {
                     return Poll::Ready(Err(EndpointError::Disabled));
                 }
                 match super::iso_out_take(index, |p| {
@@ -136,7 +137,7 @@ impl<'d, T: Instance, const SIZE: usize> EndpointOut for Endpoint<'d, T, Out, SI
                 }
                 self.data.buffer.read_volatile(&mut buf[..len]);
                 Poll::Ready(Ok(len))
-            } else if !self.is_enabled() {
+            } else if !self.enabled() {
                 Poll::Ready(Err(EndpointError::Disabled))
             } else {
                 Poll::Pending
@@ -146,13 +147,35 @@ impl<'d, T: Instance, const SIZE: usize> EndpointOut for Endpoint<'d, T, Out, SI
     }
 }
 
-impl<'d, T: Instance, const SIZE: usize> EndpointIn for Endpoint<'d, T, In, SIZE> {
-    async fn write(&mut self, buf: &[u8]) -> Result<(), EndpointError> {
-        if !self.is_enabled() {
-            return Err(EndpointError::Disabled);
+impl<'d, T: Instance, const SIZE: usize> EndpointOut for Endpoint<'d, T, Out, SIZE> {
+    async fn read_transfer(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
+        if self.info.ep_type == EndpointType::Isochronous {
+            // One packet per service interval, never merged with the next one.
+            return self.read_packet(buf).await;
         }
-        if buf.len() > self.data.max_packet_size as usize {
-            return Err(EndpointError::BufferOverflow);
+
+        if buf.is_empty() {
+            return self.read_packet(&mut []).await;
+        }
+
+        let max_packet_size = self.info.max_packet_size as usize;
+        let mut total = 0;
+        for chunk in buf.chunks_mut(max_packet_size) {
+            let n = self.read_packet(chunk).await?;
+            total += n;
+            if n < max_packet_size {
+                break;
+            }
+        }
+        Ok(total)
+    }
+}
+
+impl<'d, T: Instance, const SIZE: usize> Endpoint<'d, T, In, SIZE> {
+    /// Sends one packet of at most `max_packet_size` bytes.
+    async fn write_packet(&mut self, buf: &[u8]) -> Result<(), EndpointDisabledError> {
+        if !self.enabled() {
+            return Err(EndpointDisabledError);
         }
 
         let s = self.state();
@@ -162,8 +185,8 @@ impl<'d, T: Instance, const SIZE: usize> EndpointIn for Endpoint<'d, T, In, SIZE
             // queue it; wait while the ring is full
             return poll_fn(|ctx| {
                 s.waker.register(ctx.waker());
-                if !self.is_enabled() {
-                    return Poll::Ready(Err(EndpointError::Disabled));
+                if !self.enabled() {
+                    return Poll::Ready(Err(EndpointDisabledError));
                 }
                 if iso_in_enqueue(index, buf) {
                     Poll::Ready(Ok(()))
@@ -188,12 +211,33 @@ impl<'d, T: Instance, const SIZE: usize> EndpointIn for Endpoint<'d, T, In, SIZE
             if s.ready.load(Ordering::Acquire) {
                 s.ready.store(false, Ordering::Relaxed);
                 Poll::Ready(Ok(()))
-            } else if !self.is_enabled() {
-                Poll::Ready(Err(EndpointError::Disabled))
+            } else if !self.enabled() {
+                Poll::Ready(Err(EndpointDisabledError))
             } else {
                 Poll::Pending
             }
         })
         .await
+    }
+}
+
+impl<'d, T: Instance, const SIZE: usize> EndpointIn for Endpoint<'d, T, In, SIZE> {
+    async fn write_transfer(&mut self, buf: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
+        let max_packet_size = self.info.max_packet_size as usize;
+
+        if self.info.ep_type == EndpointType::Isochronous {
+            // One packet per service interval, which `buf` must fit in. `needs_zlp` doesn't apply.
+            if buf.len() > max_packet_size {
+                return Err(EndpointError::BufferOverflow);
+            }
+
+            return Ok(self.write_packet(buf).await?);
+        }
+
+        for packet in crate::usb::in_packets(buf, max_packet_size, needs_zlp) {
+            self.write_packet(packet).await?;
+        }
+
+        Ok(())
     }
 }
