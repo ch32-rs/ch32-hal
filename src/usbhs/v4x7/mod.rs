@@ -688,12 +688,15 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
                 return;
             }
             if flags & 0x80 != 0 {
-                for endpoint in &mut inner.endpoints {
+                // A received packet overflowed: it says nothing about IN endpoints, and bulk IN
+                // writes must not fail with BufferOverflow.
+                for index in 0..ENDPOINTS {
+                    let endpoint = &mut inner.endpoints[slot(index, false)];
                     if endpoint.enabled {
                         endpoint.overflow = true;
+                        wake |= 1 << slot(index, false);
                     }
                 }
-                wake = u16::MAX;
             }
             if flags & 0x10 != 0 {
                 // INT_ST identifies the transaction owning this DONE flag.

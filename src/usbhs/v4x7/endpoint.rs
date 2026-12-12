@@ -144,10 +144,6 @@ pub(super) async fn write_packet<T: Instance>(
             if index == 0 && regs.control(0, false).read() & 0x88 == 0x88 {
                 return Poll::Ready(Err(EndpointError::Disabled));
             }
-            if endpoint.overflow {
-                endpoint.overflow = false;
-                return Poll::Ready(Err(EndpointError::BufferOverflow));
-            }
             if !submitted {
                 if endpoint.tx_busy {
                     return Poll::Pending;
