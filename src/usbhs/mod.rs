@@ -1090,14 +1090,6 @@ pub(crate) fn state(addr: EndpointAddress) -> &'static EpState {
     }
 }
 
-/// Halt (`stalled`) or clear the halt of a bulk / interrupt endpoint; control and isochronous
-/// endpoints have no halt and ignore it. Halted, the endpoint answers STALL, and a read / write
-/// armed before or during the halt waits for the clear: an IN packet keeps its data and length
-/// and goes out after it. Clearing restarts the toggle at DATA0, halted or not (USB 2.0, 9.4.5),
-/// and answers ACK again if a read / write is armed. A packet that went through before the clear
-/// but that the interrupt hasn't counted yet (the hardware toggle moved on from `tog`) would be
-/// hidden from `toggled` by DATA0, so it is counted here: an IN one always, an OUT one while its
-/// flag is still pending and INT_ST shows it (its length is in RX_LEN only then).
 fn set_endpoint_stalled<T: Instance>(ep_addr: EndpointAddress, stalled: bool) {
     let index = ep_addr.index();
     let s = state(ep_addr);
