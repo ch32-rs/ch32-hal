@@ -4,7 +4,7 @@ use core::task::Poll;
 use embassy_usb_driver::{EndpointError, EndpointInfo, Unsupported};
 use futures::future::poll_fn;
 
-use super::{endpoint_is_enabled, set_ep_dma, set_ep_tx_len, Instance, EP_MAX_PACKET_SIZE, EP_WAKERS};
+use super::{endpoint_is_enabled, is_setup, set_ep_dma, set_ep_tx_len, Instance, EP_MAX_PACKET_SIZE, EP_WAKERS};
 use crate::interrupt::typelevel::Interrupt;
 use crate::pac::usb::vals::{EpRxResponse, EpTxResponse, UsbToken};
 use crate::usb::{Dir, EndpointData, In, Out};
@@ -83,7 +83,7 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endp
 
             let ret = if regs.int_fg().read().transfer() {
                 let status = regs.int_st().read();
-                if status.mask_uis_endp() as usize == ep {
+                if status.mask_uis_endp() as usize == ep && !is_setup(status) {
                     let token = status.mask_token();
                     let ret = match token {
                         UsbToken::IN => {
@@ -132,7 +132,7 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointOut for End
 
             let ret = if regs.int_fg().read().transfer() {
                 let status = regs.int_st().read();
-                if status.mask_uis_endp() as usize == ep {
+                if status.mask_uis_endp() as usize == ep && !is_setup(status) {
                     let ret = match status.mask_token() {
                         // A resent packet whose ACK the host missed: drop it and wait for the next.
                         UsbToken::OUT if !status.tog_ok() => {
@@ -202,10 +202,9 @@ where
                 if regs.int_fg().read().transfer() {
                     let int_status = regs.int_st().read();
 
-                    // Assume SETUP is always for EP0 — hardware may not set
-                    // mask_uis_endp to 0 when the SETUP packet arrives.
+                    // A SETUP is always for EP0: MASK_UIS_ENDP may still name another endpoint.
                     match int_status.mask_token() {
-                        UsbToken::SETUP => {
+                        _ if is_setup(int_status) => {
                             regs.uep_ctrl(0).write(|w| {
                                 w.set_mask_t_res(EpTxResponse::NAK);
                                 w.set_mask_r_res(EpRxResponse::NAK);

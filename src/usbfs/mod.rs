@@ -109,6 +109,12 @@ pub(crate) fn endpoint_is_enabled(regs: crate::pac::usb::Usbd, ep: usize, dir: D
     }
 }
 
+/// Whether the transfer flag is for a SETUP. CH32L103RM 20.2.1.6: a SETUP sets SETUP_ACT and leaves
+/// MASK_UIS_TOKEN and MASK_UIS_ENDP at the previous transaction's.
+pub(crate) fn is_setup(status: crate::pac::usb::regs::UsbIntSt) -> bool {
+    status.setup_ack() || status.mask_token() == UsbToken::SETUP
+}
+
 pub struct InterruptHandler<T: Instance> {
     _phantom: PhantomData<T>,
 }
@@ -134,6 +140,9 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
 
                 let token = status.mask_token();
                 match token {
+                    _ if is_setup(status) => {
+                        EP_WAKERS[0].wake();
+                    }
                     UsbToken::IN | UsbToken::OUT => {
                         let ep = status.mask_uis_endp();
 
