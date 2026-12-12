@@ -1085,6 +1085,7 @@ fn set_endpoint_stalled<T: Instance>(ep_addr: EndpointAddress, stalled: bool) {
     let d = T::dregs();
     let s = state(ep_addr);
     let iso = s.iso.load(Ordering::Relaxed);
+    let was_stalled = is_endpoint_stalled::<T>(ep_addr);
     critical_section::with(|_| match (ep_addr.direction(), stalled) {
         (Direction::Out, true) => d
             .ep_rx_ctrl(index)
@@ -1109,6 +1110,12 @@ fn set_endpoint_stalled<T: Instance>(ep_addr: EndpointAddress, stalled: bool) {
                 v.set_r_tog_auto(index != 0 && !iso);
             })
         }
+        // a packet armed on an endpoint that isn't halted stays armed (embassy-usb clears the
+        // halts of the endpoints it has just enabled)
+        (Direction::In, false) if !was_stalled && !iso => {
+            s.tog.store(false, Ordering::Relaxed);
+            d.ep_tx_ctrl(index).modify(|v| v.set_mask_uep_t_tog(EpTog::DATA0));
+        }
         (Direction::In, false) => {
             s.tog.store(false, Ordering::Relaxed);
             d.ep_tx_ctrl(index).write(|v| {
@@ -1118,7 +1125,7 @@ fn set_endpoint_stalled<T: Instance>(ep_addr: EndpointAddress, stalled: bool) {
             })
         }
     });
-    if !stalled && ep_addr.direction() == Direction::In && !iso {
+    if !stalled && was_stalled && ep_addr.direction() == Direction::In && !iso {
         // a write waiting on the stalled endpoint finishes (its data is dropped)
         s.armed.store(false, Ordering::Relaxed);
         s.ready.store(true, Ordering::Release);
