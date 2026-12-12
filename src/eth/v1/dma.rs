@@ -1,3 +1,4 @@
+use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::sync::atomic::{fence, Ordering};
 
@@ -13,111 +14,188 @@ pub(super) const MTU: usize = 1514;
 const TX_BUF_SIZE: usize = 1518;
 const RX_BUF_SIZE: usize = 1536;
 
-// TX descriptor word 0 (TDES0) bits
-const TDES0_OWN: u32 = 1 << 31;
-const TDES0_IC: u32 = 1 << 30; // Interrupt on completion
-const TDES0_LS: u32 = 1 << 29; // Last segment
-const TDES0_FS: u32 = 1 << 28; // First segment
-const TDES0_TCH: u32 = 1 << 20; // Second address chained
+/// `DMASR.RPS` value when RX DMA is suspended waiting for free descriptors.
+const RPS_SUSPENDED: u8 = 0b100;
 
-// RX descriptor word 0 (RDES0) bits
-const RDES0_OWN: u32 = 1 << 31;
-const RDES0_FS: u32 = 1 << 9; // First descriptor
-const RDES0_LS: u32 = 1 << 8; // Last descriptor
-const RDES0_ES: u32 = 1 << 15; // Error summary
-const RDES0_FL_MASK: u32 = 0x3FFF0000; // Frame length mask
-const RDES0_FL_SHIFT: u32 = 16;
+/// Volatile 32-bit DMA descriptor word shared with the Ethernet MAC.
+#[repr(transparent)]
+struct DmaWord(UnsafeCell<u32>);
 
-// RX descriptor word 1 (RDES1) bits
-const RDES1_RCH: u32 = 1 << 14; // Second address chained
+// Safety: descriptors are owned by `TDesRing`/`RDesRing` (not shared across
+// threads without synchronization), and hardware access is synchronized by
+// the OWN bit plus memory fences.
+unsafe impl Sync for DmaWord {}
+
+impl DmaWord {
+    const fn new(val: u32) -> Self {
+        Self(UnsafeCell::new(val))
+    }
+
+    #[inline]
+    fn read(&self) -> u32 {
+        unsafe { core::ptr::read_volatile(self.0.get()) }
+    }
+
+    #[inline]
+    fn write(&mut self, val: u32) {
+        unsafe { core::ptr::write_volatile(self.0.get(), val) }
+    }
+}
+
+/// TX descriptor word 0 (`TDES0`) bitfields.
+#[derive(Clone, Copy)]
+struct TDes0(u32);
+
+impl TDes0 {
+    const OWN: u32 = 1 << 31;
+    const IC: u32 = 1 << 30; // Interrupt on completion
+    const LS: u32 = 1 << 29; // Last segment
+    const FS: u32 = 1 << 28; // First segment
+    const TCH: u32 = 1 << 20; // Second address chained
+
+    const CHAINED_SINGLE_FRAME: Self = Self(Self::TCH | Self::IC | Self::FS | Self::LS);
+
+    #[inline]
+    fn is_owned_by_dma(self) -> bool {
+        self.0 & Self::OWN != 0
+    }
+
+    #[inline]
+    fn with_dma_owner(self) -> Self {
+        Self(self.0 | Self::OWN)
+    }
+}
+
+/// RX descriptor word 0 (`RDES0`) bitfields.
+#[derive(Clone, Copy)]
+struct RDes0(u32);
+
+impl RDes0 {
+    const OWN: u32 = 1 << 31;
+    const ES: u32 = 1 << 15; // Error summary
+    const FS: u32 = 1 << 9; // First descriptor
+    const LS: u32 = 1 << 8; // Last descriptor
+    const FL_MASK: u32 = 0x3FFF;
+    const FL_SHIFT: u32 = 16;
+
+    const DMA_OWNED: Self = Self(Self::OWN);
+
+    #[inline]
+    fn is_owned_by_dma(self) -> bool {
+        self.0 & Self::OWN != 0
+    }
+
+    #[inline]
+    fn is_single_segment(self) -> bool {
+        self.0 & (Self::FS | Self::LS) == (Self::FS | Self::LS)
+    }
+
+    #[inline]
+    fn has_error(self) -> bool {
+        self.0 & Self::ES != 0
+    }
+
+    /// Frame length reported by hardware (includes 4-byte FCS).
+    #[inline]
+    fn frame_len(self) -> usize {
+        ((self.0 >> Self::FL_SHIFT) & Self::FL_MASK) as usize
+    }
+}
+
+/// RX descriptor word 1 (`RDES1`) bitfields.
+#[derive(Clone, Copy)]
+struct RDes1(u32);
+
+impl RDes1 {
+    const RCH: u32 = 1 << 14; // Second address chained
+    const RBS1_MASK: u32 = 0x1FFF;
+
+    const fn chained(buf_size: usize) -> Self {
+        assert!(buf_size <= Self::RBS1_MASK as usize);
+        Self(Self::RCH | buf_size as u32)
+    }
+}
 
 /// A single TX DMA descriptor (4 x 32-bit words).
 #[repr(C, align(4))]
 pub struct TDes {
-    tdes0: u32,
-    tdes1: u32,
-    tdes2: u32,
-    tdes3: u32,
+    tdes0: DmaWord,
+    tdes1: DmaWord,
+    tdes2: DmaWord,
+    tdes3: DmaWord,
 }
 
 impl TDes {
     pub const fn new() -> Self {
         Self {
-            tdes0: 0,
-            tdes1: 0,
-            tdes2: 0,
-            tdes3: 0,
+            tdes0: DmaWord::new(0),
+            tdes1: DmaWord::new(0),
+            tdes2: DmaWord::new(0),
+            tdes3: DmaWord::new(0),
         }
     }
 
     #[inline]
-    fn tdes0(&self) -> u32 {
-        unsafe { core::ptr::read_volatile(&self.tdes0) }
+    fn status(&self) -> TDes0 {
+        TDes0(self.tdes0.read())
     }
 
     #[inline]
-    fn set_tdes0(&mut self, val: u32) {
-        unsafe { core::ptr::write_volatile(&mut self.tdes0, val) }
+    fn init_cpu_owned(&mut self) {
+        self.tdes0.write(TDes0::CHAINED_SINGLE_FRAME.0);
+        self.tdes1.write(0);
     }
 
     #[inline]
-    fn set_tdes1(&mut self, val: u32) {
-        unsafe { core::ptr::write_volatile(&mut self.tdes1, val) }
+    fn set_chain(&mut self, buf_addr: u32, next_desc: u32) {
+        self.tdes2.write(buf_addr);
+        self.tdes3.write(next_desc);
     }
 
     #[inline]
-    fn set_tdes2(&mut self, val: u32) {
-        unsafe { core::ptr::write_volatile(&mut self.tdes2, val) }
-    }
-
-    #[inline]
-    fn set_tdes3(&mut self, val: u32) {
-        unsafe { core::ptr::write_volatile(&mut self.tdes3, val) }
+    fn submit(&mut self, buf_addr: u32, len: usize) {
+        self.tdes2.write(buf_addr);
+        self.tdes1.write(len as u32);
+        fence(Ordering::Release);
+        let status = self.status().with_dma_owner();
+        self.tdes0.write(status.0);
     }
 }
 
 /// A single RX DMA descriptor (4 x 32-bit words).
 #[repr(C, align(4))]
 pub struct RDes {
-    rdes0: u32,
-    rdes1: u32,
-    rdes2: u32,
-    rdes3: u32,
+    rdes0: DmaWord,
+    rdes1: DmaWord,
+    rdes2: DmaWord,
+    rdes3: DmaWord,
 }
 
 impl RDes {
     pub const fn new() -> Self {
         Self {
-            rdes0: 0,
-            rdes1: 0,
-            rdes2: 0,
-            rdes3: 0,
+            rdes0: DmaWord::new(0),
+            rdes1: DmaWord::new(0),
+            rdes2: DmaWord::new(0),
+            rdes3: DmaWord::new(0),
         }
     }
 
     #[inline]
-    fn rdes0(&self) -> u32 {
-        unsafe { core::ptr::read_volatile(&self.rdes0) }
+    fn status(&self) -> RDes0 {
+        RDes0(self.rdes0.read())
     }
 
     #[inline]
-    fn set_rdes0(&mut self, val: u32) {
-        unsafe { core::ptr::write_volatile(&mut self.rdes0, val) }
+    fn give_to_dma(&mut self) {
+        self.rdes0.write(RDes0::DMA_OWNED.0);
     }
 
     #[inline]
-    fn set_rdes1(&mut self, val: u32) {
-        unsafe { core::ptr::write_volatile(&mut self.rdes1, val) }
-    }
-
-    #[inline]
-    fn set_rdes2(&mut self, val: u32) {
-        unsafe { core::ptr::write_volatile(&mut self.rdes2, val) }
-    }
-
-    #[inline]
-    fn set_rdes3(&mut self, val: u32) {
-        unsafe { core::ptr::write_volatile(&mut self.rdes3, val) }
+    fn set_chain(&mut self, buf_size: usize, buf_addr: u32, next_desc: u32) {
+        self.rdes1.write(RDes1::chained(buf_size).0);
+        self.rdes2.write(buf_addr);
+        self.rdes3.write(next_desc);
     }
 }
 
@@ -135,18 +213,10 @@ pub struct TDesRing<'d, T: Instance, const N: usize> {
 
 impl<'d, T: Instance, const N: usize> TDesRing<'d, T, N> {
     pub(super) fn new(desc: &'d mut [TDes; N], buf: &'d mut [[u8; TX_BUF_SIZE]; N]) -> Self {
-        // Set up chained descriptors
         for i in 0..N {
-            let next = if i + 1 < N {
-                &desc[i + 1] as *const TDes as u32
-            } else {
-                &desc[0] as *const TDes as u32
-            };
-
-            desc[i].set_tdes2(buf[i].as_ptr() as u32);
-            desc[i].set_tdes3(next);
+            let next = &desc[(i + 1) % N] as *const TDes as u32;
+            desc[i].set_chain(buf[i].as_ptr() as u32, next);
         }
-        // Last descriptor chains back to first (already set in loop above).
 
         let mut ring = Self {
             desc,
@@ -162,8 +232,7 @@ impl<'d, T: Instance, const N: usize> TDesRing<'d, T, N> {
     /// before its first start or after a completed MAC/DMA software reset.
     pub(super) fn reset(&mut self) {
         for d in self.desc.iter_mut() {
-            d.set_tdes0(TDES0_TCH | TDES0_IC | TDES0_FS | TDES0_LS);
-            d.set_tdes1(0);
+            d.init_cpu_owned();
         }
         self.index = 0;
         T::regs()
@@ -173,26 +242,13 @@ impl<'d, T: Instance, const N: usize> TDesRing<'d, T, N> {
 
     /// Returns a mutable slice of the next available TX buffer, or None if DMA owns it.
     pub fn available(&mut self) -> Option<&mut [u8]> {
-        let d = &self.desc[self.index];
-        if d.tdes0() & TDES0_OWN == 0 {
-            Some(&mut self.buf[self.index][..])
-        } else {
-            None
-        }
+        (!self.desc[self.index].status().is_owned_by_dma()).then_some(&mut self.buf[self.index][..])
     }
 
     /// Submit the current TX buffer to the DMA for transmission.
     pub fn transmit(&mut self, len: usize) {
-        let d = &mut self.desc[self.index];
-
-        // Set buffer pointer and length
-        d.set_tdes2(self.buf[self.index].as_ptr() as u32);
-        d.set_tdes1(len as u32);
-
-        // Set ownership to DMA with fence
-        fence(Ordering::Release);
-        let base = d.tdes0() & !TDES0_OWN;
-        d.set_tdes0(base | TDES0_OWN);
+        let buf_addr = self.buf[self.index].as_ptr() as u32;
+        self.desc[self.index].submit(buf_addr, len);
 
         // Advance ring index
         self.index = (self.index + 1) % N;
@@ -236,17 +292,9 @@ pub struct RDesRing<'d, T: Instance, const N: usize> {
 impl<'d, T: Instance, const N: usize> RDesRing<'d, T, N> {
     pub(super) fn new(desc: &'d mut [RDes; N], buf: &'d mut [[u8; RX_BUF_SIZE]; N]) -> Self {
         for i in 0..N {
-            let next = if i + 1 < N {
-                &desc[i + 1] as *const RDes as u32
-            } else {
-                &desc[0] as *const RDes as u32
-            };
-
-            desc[i].set_rdes1(RDES1_RCH | (RX_BUF_SIZE as u32 & 0x1FFF));
-            desc[i].set_rdes2(buf[i].as_ptr() as u32);
-            desc[i].set_rdes3(next);
+            let next = &desc[(i + 1) % N] as *const RDes as u32;
+            desc[i].set_chain(RX_BUF_SIZE, buf[i].as_ptr() as u32, next);
         }
-        // Last descriptor chains back to first (already set in loop above).
 
         let mut ring = Self {
             desc,
@@ -262,7 +310,7 @@ impl<'d, T: Instance, const N: usize> RDesRing<'d, T, N> {
     /// either before its first start or after a completed MAC/DMA software reset.
     pub(super) fn reset(&mut self) {
         for d in self.desc.iter_mut() {
-            d.set_rdes0(RDES0_OWN);
+            d.give_to_dma();
         }
         self.index = 0;
         T::regs()
@@ -275,7 +323,7 @@ impl<'d, T: Instance, const N: usize> RDesRing<'d, T, N> {
         // A buffer released just before DMA suspended needs a demand poll.
         // On a full ring that would only raise RBUS again, waking the driver
         // in a loop until a buffer is released.
-        if T::regs().dmasr().read().rps() == 0b100 && self.dma_owns_current() {
+        if T::regs().dmasr().read().rps() == RPS_SUSPENDED && self.dma_owns_current() {
             self.resume_rx();
         }
 
@@ -283,21 +331,20 @@ impl<'d, T: Instance, const N: usize> RDesRing<'d, T, N> {
         // that good frames queued behind them are not delayed until the next
         // interrupt. Ends at a good frame or at a descriptor the DMA owns
         // (every skipped descriptor is given back to the DMA).
-        let rdes0 = loop {
-            let rdes0 = self.desc[self.index].rdes0();
-            if rdes0 & RDES0_OWN != 0 {
+        let status = loop {
+            let status = self.desc[self.index].status();
+            if status.is_owned_by_dma() {
                 self.release_stuck_descriptor();
                 return None;
             }
-            let single = rdes0 & (RDES0_FS | RDES0_LS) == (RDES0_FS | RDES0_LS);
-            if single && rdes0 & RDES0_ES == 0 {
-                break rdes0;
+            if status.is_single_segment() && !status.has_error() {
+                break status;
             }
             self.pop_packet();
         };
 
         // Extract frame length (includes CRC, subtract 4)
-        let len = ((rdes0 & RDES0_FL_MASK) >> RDES0_FL_SHIFT) as usize;
+        let len = status.frame_len();
         let len = if len >= 4 { len - 4 } else { len };
         let len = len.min(RX_BUF_SIZE);
 
@@ -308,10 +355,8 @@ impl<'d, T: Instance, const N: usize> RDesRing<'d, T, N> {
 
     /// Release the current RX descriptor back to DMA ownership.
     pub fn pop_packet(&mut self) {
-        let d = &mut self.desc[self.index];
-
         fence(Ordering::Release);
-        d.set_rdes0(RDES0_OWN);
+        self.desc[self.index].give_to_dma();
 
         // Publish ownership before notifying DMA that buffers are available.
         fence(Ordering::SeqCst);
@@ -333,11 +378,11 @@ impl<'d, T: Instance, const N: usize> RDesRing<'d, T, N> {
             return;
         }
         let d = &mut self.desc[next];
-        if d.rdes0() & RDES0_OWN != 0 {
+        if d.status().is_owned_by_dma() {
             return;
         }
         fence(Ordering::Release);
-        d.set_rdes0(RDES0_OWN);
+        d.give_to_dma();
         fence(Ordering::SeqCst);
         self.demand_poll();
     }
@@ -348,7 +393,7 @@ impl<'d, T: Instance, const N: usize> RDesRing<'d, T, N> {
 
         // The interrupt handler may already have cleared RBUS. The process
         // state still tells us whether RX DMA is suspended waiting for buffers.
-        if status.rps() == 0b100 {
+        if status.rps() == RPS_SUSPENDED {
             r.dmasr().write(|w| w.set_rbus(status.rbus()));
             self.demand_poll();
         }
@@ -361,7 +406,7 @@ impl<'d, T: Instance, const N: usize> RDesRing<'d, T, N> {
         self.desc
             .iter()
             .find(|d| *d as *const RDes as u32 == current)
-            .map_or(true, |d| d.rdes0() & RDES0_OWN != 0)
+            .map_or(true, |d| d.status().is_owned_by_dma())
     }
 
     fn demand_poll(&self) {
