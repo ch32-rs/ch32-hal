@@ -6,7 +6,7 @@
 
 use core::future::poll_fn;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use core::task::Poll;
 
 use embassy_sync::waitqueue::AtomicWaker;
@@ -82,6 +82,8 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
             let index = istr.ep_id() as usize;
             let mut epr = regs.epr(index).read();
             if epr.ctr_rx() {
+                // The next OUT to this endpoint overwrites COUNT_RX, even when NAKed.
+                EP_RX_COUNT[index].store(btable::read_out_len::<T>(index) & 0x3FF, Ordering::Release);
                 if index == 0 && epr.setup() {
                     EP0_SETUP.store(true, Ordering::Relaxed);
                     // CH32FV2x_V3xRM v2.5 Page 356:
@@ -127,6 +129,7 @@ static BUS_WAKER: AtomicWaker = NEW_AW;
 static EP0_SETUP: AtomicBool = AtomicBool::new(false);
 static EP_IN_WAKERS: [AtomicWaker; EP_COUNT] = [NEW_AW; EP_COUNT];
 static EP_OUT_WAKERS: [AtomicWaker; EP_COUNT] = [NEW_AW; EP_COUNT];
+static EP_RX_COUNT: [AtomicU16; EP_COUNT] = [const { AtomicU16::new(0) }; EP_COUNT];
 static IRQ_RESET: AtomicBool = AtomicBool::new(false);
 static IRQ_SUSPEND: AtomicBool = AtomicBool::new(false);
 static IRQ_RESUME: AtomicBool = AtomicBool::new(false);
@@ -538,6 +541,8 @@ impl<'d, T: Instance> driver::Bus for Bus<'d, T> {
 
     fn endpoint_set_enabled(&mut self, ep_addr: EndpointAddress, enabled: bool) {
         // This can race, so do a retry loop.
+        // Enabling also resets the data toggle, except on isochronous endpoints, where it selects
+        // the buffer. Writing DTOG's current value clears it.
         let reg = T::regs().epr(ep_addr.index() as _);
         match ep_addr.direction() {
             Direction::In => {
@@ -547,11 +552,13 @@ impl<'d, T: Instance> driver::Bus for Bus<'d, T> {
                         true => Stat::NAK,
                     };
                     let r = reg.read();
-                    if r.stat_tx() == want_stat {
+                    let reset_dtog = enabled && r.ep_type() != EpType::ISO && r.dtog_tx();
+                    if r.stat_tx() == want_stat && !reset_dtog {
                         break;
                     }
                     let mut w = invariant(r);
                     w.set_stat_tx(Stat::from_bits(r.stat_tx().to_bits() ^ want_stat.to_bits()));
+                    w.set_dtog_tx(reset_dtog);
                     reg.write_value(w);
                 }
                 EP_IN_WAKERS[ep_addr.index()].wake();
@@ -563,11 +570,13 @@ impl<'d, T: Instance> driver::Bus for Bus<'d, T> {
                         true => Stat::VALID,
                     };
                     let r = reg.read();
-                    if r.stat_rx() == want_stat {
+                    let reset_dtog = enabled && r.ep_type() != EpType::ISO && r.dtog_rx();
+                    if r.stat_rx() == want_stat && !reset_dtog {
                         break;
                     }
                     let mut w = invariant(r);
                     w.set_stat_rx(Stat::from_bits(r.stat_rx().to_bits() ^ want_stat.to_bits()));
+                    w.set_dtog_rx(reset_dtog);
                     reg.write_value(w);
                 }
                 EP_OUT_WAKERS[ep_addr.index()].wake();
@@ -597,43 +606,55 @@ impl<'d, T: Instance> driver::Bus for Bus<'d, T> {
 /// endpoint alike.
 fn set_endpoint_stalled<T: Instance>(ep_addr: EndpointAddress, stalled: bool) {
     // This can race, so do a retry loop.
+    // Only bulk and interrupt endpoints have a halt. Clearing it also resets the data toggle.
+    // If disabled, stall does nothing. Checked once: a racing toggle can land on DISABLED.
     let reg = T::regs().epr(ep_addr.index() as _);
+    let r = reg.read();
+    let stat = match ep_addr.direction() {
+        Direction::In => r.stat_tx(),
+        Direction::Out => r.stat_rx(),
+    };
+    if !matches!(r.ep_type(), EpType::BULK | EpType::INTERRUPT) || stat == Stat::DISABLED {
+        return;
+    }
     match ep_addr.direction() {
         Direction::In => {
             loop {
                 let r = reg.read();
-                match r.stat_tx() {
-                    Stat::DISABLED => break, // if disabled, stall does nothing.
-                    Stat::STALL => break,    // done!
-                    _ => {
-                        let want_stat = match stalled {
-                            false => Stat::NAK,
-                            true => Stat::STALL,
-                        };
-                        let mut w = invariant(r);
-                        w.set_stat_tx(Stat::from_bits(r.stat_tx().to_bits() ^ want_stat.to_bits()));
-                        reg.write_value(w);
-                    }
+                let stat = r.stat_tx();
+                let want_stat = match (stalled, stat) {
+                    (true, _) => Stat::STALL,
+                    (false, Stat::STALL) => Stat::NAK,
+                    (false, stat) => stat,
+                };
+                let reset_dtog = !stalled && r.dtog_tx();
+                if stat == want_stat && !reset_dtog {
+                    break;
                 }
+                let mut w = invariant(r);
+                w.set_stat_tx(Stat::from_bits(stat.to_bits() ^ want_stat.to_bits()));
+                w.set_dtog_tx(reset_dtog);
+                reg.write_value(w);
             }
             EP_IN_WAKERS[ep_addr.index()].wake();
         }
         Direction::Out => {
             loop {
                 let r = reg.read();
-                match r.stat_rx() {
-                    Stat::DISABLED => break, // if disabled, stall does nothing.
-                    Stat::STALL => break,    // done!
-                    _ => {
-                        let want_stat = match stalled {
-                            false => Stat::VALID,
-                            true => Stat::STALL,
-                        };
-                        let mut w = invariant(r);
-                        w.set_stat_rx(Stat::from_bits(r.stat_rx().to_bits() ^ want_stat.to_bits()));
-                        reg.write_value(w);
-                    }
+                let stat = r.stat_rx();
+                let want_stat = match (stalled, stat) {
+                    (true, _) => Stat::STALL,
+                    (false, Stat::STALL) => Stat::VALID,
+                    (false, stat) => stat,
+                };
+                let reset_dtog = !stalled && r.dtog_rx();
+                if stat == want_stat && !reset_dtog {
+                    break;
                 }
+                let mut w = invariant(r);
+                w.set_stat_rx(Stat::from_bits(stat.to_bits() ^ want_stat.to_bits()));
+                w.set_dtog_rx(reset_dtog);
+                reg.write_value(w);
             }
             EP_OUT_WAKERS[ep_addr.index()].wake();
         }
@@ -685,7 +706,7 @@ impl<'d, T: Instance, D> Endpoint<'d, T, D> {
 
     fn read_data(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
         let index = self.info.addr.index();
-        let rx_len = btable::read_out_len::<T>(index) as usize & 0x3FF;
+        let rx_len = EP_RX_COUNT[index].load(Ordering::Acquire) as usize;
         if rx_len > buf.len() {
             return Err(EndpointError::BufferOverflow);
         }
@@ -758,8 +779,10 @@ impl<'d, T: Instance> driver::EndpointOut for Endpoint<'d, T, Out> {
         let stat = poll_fn(|cx| {
             EP_OUT_WAKERS[index].register(cx.waker());
             let regs = T::regs();
-            let stat = regs.epr(index).read().stat_rx();
-            if matches!(stat, Stat::NAK | Stat::DISABLED) {
+            let epr = regs.epr(index).read();
+            let stat = epr.stat_rx();
+            // wait for the interrupt to store the length
+            if stat == Stat::DISABLED || (stat == Stat::NAK && !epr.ctr_rx()) {
                 Poll::Ready(stat)
             } else {
                 Poll::Pending
@@ -898,7 +921,9 @@ impl<'d, T: Instance> driver::ControlPipe for ControlPipe<'d, T> {
         poll_fn(|cx| {
             EP_OUT_WAKERS[0].register(cx.waker());
             let regs = T::regs();
-            if regs.epr(0).read().stat_rx() == Stat::NAK {
+            let epr = regs.epr(0).read();
+            // wait for the interrupt to store the length
+            if epr.stat_rx() == Stat::NAK && !epr.ctr_rx() {
                 Poll::Ready(())
             } else {
                 Poll::Pending
