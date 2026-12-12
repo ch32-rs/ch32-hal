@@ -437,8 +437,23 @@ where
             enabled
         );
 
-        endpoint_set_enabled(T::regs(), ep_addr.index(), ep_addr.direction(), enabled);
-        EP_WAKERS[ep_addr.index() as usize].wake();
+        let regs = T::regs();
+        let ep = ep_addr.index();
+        if enabled && ep != 0 && ep < MAX_NR_EP {
+            // A configured endpoint starts at DATA0.
+            regs.uep_ctrl(ep).modify(|v| match ep_addr.direction() {
+                Direction::In => {
+                    v.set_t_tog(false);
+                    v.set_mask_t_res(EpTxResponse::NAK);
+                }
+                Direction::Out => {
+                    v.set_mask_r_tog(false);
+                    v.set_mask_r_res(EpRxResponse::NAK);
+                }
+            });
+        }
+        endpoint_set_enabled(regs, ep, ep_addr.direction(), enabled);
+        EP_WAKERS[ep].wake();
     }
 
     fn endpoint_set_stalled(&mut self, _ep_addr: EndpointAddress, _stalled: bool) {

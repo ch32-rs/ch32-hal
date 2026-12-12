@@ -75,10 +75,8 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endp
 
         self.data.buffer.write_volatile(buf);
         set_ep_tx_len(regs, ep, buf.len());
-        regs.uep_ctrl(ep).modify(|v| {
-            v.set_t_tog(!v.t_tog());
-            v.set_mask_t_res(EpTxResponse::ACK);
-        });
+        // T_TOG is the PID this packet goes out with; it flips once the host has it.
+        regs.uep_ctrl(ep).modify(|v| v.set_mask_t_res(EpTxResponse::ACK));
 
         poll_fn(|ctx| {
             super::EP_WAKERS[ep].register(ctx.waker());
@@ -91,6 +89,7 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endp
                         UsbToken::IN => {
                             regs.uep_ctrl(ep).modify(|v| {
                                 v.set_mask_t_res(EpTxResponse::NAK);
+                                v.set_t_tog(!v.t_tog());
                             });
                             Poll::Ready(Ok(()))
                         }
@@ -125,11 +124,8 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointOut for End
         let ep = self.info.addr.index();
         let regs = T::regs();
 
-        // L1FS names the RX toggle MASK_R_TOG (otg_fs calls it R_TOG).
-        regs.uep_ctrl(ep).modify(|v| {
-            v.set_mask_r_tog(!v.mask_r_tog());
-            v.set_mask_r_res(EpRxResponse::ACK);
-        });
+        // MASK_R_TOG is the PID the next packet must have; it flips once one arrives.
+        regs.uep_ctrl(ep).modify(|v| v.set_mask_r_res(EpRxResponse::ACK));
 
         let bytes_read = poll_fn(|ctx| {
             super::EP_WAKERS[ep].register(ctx.waker());
@@ -138,7 +134,14 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointOut for End
                 let status = regs.int_st().read();
                 if status.mask_uis_endp() as usize == ep {
                     let ret = match status.mask_token() {
+                        // A resent packet whose ACK the host missed: drop it and wait for the next.
+                        UsbToken::OUT if !status.tog_ok() => {
+                            regs.int_fg().write(|v| v.set_transfer(true));
+                            unsafe { T::Interrupt::enable() };
+                            return Poll::Pending;
+                        }
                         UsbToken::OUT => {
+                            regs.uep_ctrl(ep).modify(|v| v.set_mask_r_tog(!v.mask_r_tog()));
                             let len = regs.rx_len().read().0 as usize;
                             self.data.buffer.read_volatile(&mut buf[..len]);
                             Poll::Ready(Ok(len))
