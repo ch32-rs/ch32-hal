@@ -375,12 +375,17 @@ impl<'d, T: Instance, M: PeriMode> Spi<'d, T, M> {
         let _cleanup = OnDrop::new(|| cleanup(T::REGS));
         self.prepare::<W>(false)?;
         T::REGS.ctlr1().modify(|w| w.set_spe(true));
-        for index in 0..length {
-            let sent = write.get(index).copied().unwrap_or_default();
-            let received = transfer_word(&T::REGS, sent)?;
-            if let Some(destination) = read.get_mut(index) {
-                *destination = received;
-            }
+        let common = read.len().min(write.len());
+        let (read_common, read_tail) = read.split_at_mut(common);
+        let (write_common, write_tail) = write.split_at(common);
+        for (dst, &src) in read_common.iter_mut().zip(write_common) {
+            *dst = transfer_word(&T::REGS, src)?;
+        }
+        for dst in read_tail {
+            *dst = transfer_word(&T::REGS, W::default())?;
+        }
+        for &src in write_tail {
+            transfer_word(&T::REGS, src)?;
         }
         self.blocking_flush()
     }

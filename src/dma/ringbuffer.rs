@@ -446,18 +446,13 @@ impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
     }
     /// Copy into the dma buffer at `data_range` from `buf`
     fn copy_from(&mut self, buf: &[W], data_range: Range<usize>) -> usize {
-        // Limit the number of elements that can be copied
-        let length = usize::min(data_range.len(), buf.len());
+        let dst = &mut self.dma_buf[data_range];
+        let length = dst.len().min(buf.len());
 
-        // Copy into dma buffer from read buffer
-        // We need to do it like this instead of a simple copy_from_slice() because
-        // reading from a part of memory that may be simultaneously written to is unsafe
-        unsafe {
-            let dma_buf = self.dma_buf.as_mut_ptr();
-
-            for i in 0..length {
-                core::ptr::write_volatile(dma_buf.offset((data_range.start + i) as isize), buf[i]);
-            }
+        // Copy into dma buffer from read buffer.
+        // Volatile because the DMA controller may read this memory concurrently.
+        for (slot, &word) in dst.iter_mut().zip(buf) {
+            unsafe { core::ptr::write_volatile(slot, word) };
         }
 
         length

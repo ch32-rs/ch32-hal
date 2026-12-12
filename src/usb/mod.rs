@@ -74,19 +74,15 @@ impl<const SIZE: usize> Default for EndpointDataBuffer<SIZE> {
 impl<const SIZE: usize> EndpointDataBuffer<SIZE> {
     pub(crate) fn read_volatile(&self, buf: &mut [u8]) {
         assert!(buf.len() <= self.data.len());
-        let len = buf.len();
-
-        for i in 0..len {
-            buf[i] = unsafe { core::ptr::read_volatile(&self.data[i]) };
+        for (dst, src) in buf.iter_mut().zip(&self.data) {
+            *dst = unsafe { core::ptr::read_volatile(src) };
         }
     }
 
     pub(crate) fn write_volatile(&mut self, buf: &[u8]) {
         assert!(buf.len() <= self.data.len());
-        let len = buf.len();
-
-        for i in 0..len {
-            unsafe { core::ptr::write_volatile(&mut self.data[i], buf[i]) };
+        for (dst, &src) in self.data.iter_mut().zip(buf) {
+            unsafe { core::ptr::write_volatile(dst, src) };
         }
     }
 
