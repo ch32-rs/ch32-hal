@@ -161,7 +161,6 @@ pub unsafe trait InterruptExt: InterruptNumber + Copy {
 
     /// Check if interrupt is being handled.
     #[inline]
-    #[cfg(not(armv6m))]
     fn is_active(self) -> bool {
         pfic::is_active(self.number() as u8)
     }

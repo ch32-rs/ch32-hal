@@ -3,9 +3,55 @@ use std::fmt::Write;
 use std::path::PathBuf;
 use std::{env, fs};
 
-use ch32_metapac::metadata::METADATA;
+use ch32_metapac::metadata::{ALL_CHIPS, ALL_PERIPHERAL_NAMES, ALL_PERIPHERAL_VERSIONS, METADATA};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
+
+/// Chip cfgs for a HAL feature or a metapac chip name: the part (`ch32v203`),
+/// the family (`ch32v2`), the Qingke core, the H4 hart and, on CH32 parts, the
+/// density class (`d8c`). Cargo feature variables spell `-` as `_`, and metapac
+/// names the H4 harts `-qingke-v3f`/`-qingke-v5f`.
+fn chip_cfgs(chip: &str) -> Vec<String> {
+    let chip = chip.to_ascii_lowercase().replace('_', "-").replace("-qingke-", "-");
+    let (part, family) = if chip.starts_with("ch32") {
+        (&chip[..8], &chip[..6])
+    } else {
+        // ch641, ch643
+        (&chip[..5], &chip[..5])
+    };
+    let core = match family {
+        "ch32v0" | "ch32m0" | "ch641" => "qingke_v2",
+        "ch32v1" | "ch32v4" => "qingke_v3",
+        _ => "qingke_v4", // v4b, v4c, v4f
+    };
+    let mut cfgs = vec![part.to_string(), family.to_string(), core.to_string()];
+
+    // A V5F image cannot own the SysTick time driver: its counter interrupts
+    // through vector 13, which `qingke-rt` does not expose.
+    if chip.ends_with("-v5f") {
+        cfgs.push("qingke_v5f".to_string());
+    }
+
+    // D(ensity) 6 (2^6) or 8 (2^8), then C(onnectivity) or W(ireless).
+    // X035 (USBPD connectivity) is left out.
+    if chip.starts_with("ch32") {
+        let density = match chip.as_bytes()[9] {
+            b'6' | b'7' | b'8' => Some("d6"),
+            b'b' | b'c' => Some("d8"),
+            _ => None, // undocumented
+        };
+        let subtype = match &chip[6..8] {
+            "03" => Some(""),
+            "05" | "07" | "17" => Some("c"),
+            "08" => Some("w"),
+            _ => None,
+        };
+        if let (Some(density), Some(subtype)) = (density, subtype) {
+            cfgs.push(format!("{density}{subtype}"));
+        }
+    }
+    cfgs
+}
 
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -24,64 +70,37 @@ fn main() {
     .unwrap()
     .to_ascii_lowercase();
 
-    // Add chip name and family cfg flags on the fly
-    let (chip_base_name, chip_family) = if chip_name.starts_with("ch32") {
-        (chip_name[..8].to_string(), chip_name[..6].to_string())
-    } else {
-        // On of ch643, ch641
-        (chip_name[..5].to_string(), chip_name[..5].to_string())
-    };
-    println!("cargo:rustc-cfg={}", chip_base_name); // ch32v103, ch32v003, ch32x035, ch643, ch641, etc.
-    println!("cargo:rustc-cfg={}", chip_family); // On of ch32x0, ch32v0, ch32m0, ch32v1, ch32v2, ch32v3, ch32l1, ch643, ch641
-
-    // Add Qingke IP core version cfg flags on the fly
-    // qingke_v2, qingke_v3, qingke_v4
-    let qingke_ver = match &*chip_family {
-        "ch32v0" | "ch32m0" | "ch641" => "qingke_v2",
-        "ch32v1" => "qingke_v3",
-        "ch32v4" => "qingke_v3",
-        "ch32v2" | "ch32v3" | "ch32l1" | "ch643" => "qingke_v4", // v4b, v4c, v4f
-        _ => "qingke_v4",
-    };
-    println!("cargo:rustc-cfg={}", qingke_ver);
-
-    // A CH32H4 feature names one hart (`…-v3f` or `…-v5f`). The V5F image
-    // cannot own the SysTick time driver: its counter interrupts through
-    // vector 13, which `qingke-rt` does not expose. The feature is named like
-    // `ch32h417qeu6-v5f`, so the env key carries the chip name, not `V5F`.
-    println!("cargo:rustc-check-cfg=cfg(qingke_v5f)");
-    if chip_name.ends_with("-v5f") {
-        println!("cargo:rustc-cfg=qingke_v5f");
+    let selected = chip_cfgs(&chip_name);
+    let chip_family = selected[1].clone();
+    for cfg in &selected {
+        println!("cargo:rustc-cfg={cfg}");
     }
 
-    // Add CH32 specific cfg flags: D6, D8, D8C, D8W
-    // D(Density), 6(2^6), 8(2^8)
-    // C(Connectivity / Interconnectivity)
-    // W(Wireless)
-    if chip_name.starts_with("ch32") {
-        let density = match chip_name.as_bytes()[9] {
-            b'6' | b'7' | b'8' => Some("D6"),
-            b'b' | b'c' => Some("D8"),
-            _ => None, // undocumented, leave it empty
-        };
-        let subtype = match &chip_name[6..8] {
-            "03" => Some(""),  // General purpose
-            "05" => Some("C"), // Connectivity
-            "07" => Some("C"), // Interconnectivity
-            "17" => Some("C"), // Interconnectivity
-            "08" => Some("W"), // Wireless
-            _ => None,         // 35: Connectivity of USBPD
-        };
-        match (density, subtype) {
-            (Some(density), Some(subtype)) => {
-                println!(
-                    "cargo:rustc-cfg={}{}",
-                    density.to_ascii_lowercase(),
-                    subtype.to_ascii_lowercase()
-                );
-            }
-            _ => (),
-        }
+    // Declare every cfg the generated metadata can set on any chip, so
+    // `unexpected_cfgs` still catches misspelled gates that are inactive here.
+    let declared: BTreeSet<String> = ALL_CHIPS
+        .iter()
+        .copied()
+        .chain([chip_name.as_str()])
+        .flat_map(chip_cfgs)
+        .chain(ALL_PERIPHERAL_VERSIONS.iter().flat_map(|(kind, versions)| {
+            std::iter::once(kind.to_string()).chain(versions.iter().map(move |version| format!("{kind}_{version}")))
+        }))
+        .chain(
+            ALL_PERIPHERAL_NAMES
+                .iter()
+                .map(|name| format!("peri_{}", name.to_ascii_lowercase())),
+        )
+        .chain(
+            ALL_PERIPHERAL_NAMES
+                .iter()
+                .filter(|name| name.starts_with("TIM"))
+                .map(|name| format!("time_driver_{}", name.to_ascii_lowercase())),
+        )
+        .chain(["time_driver_timer".to_string()])
+        .collect();
+    for cfg in &declared {
+        println!("cargo:rustc-check-cfg=cfg({cfg})");
     }
 
     // Add peripheral cfg flags on the fly
@@ -92,22 +111,15 @@ fn main() {
         }
     }
 
-    // `afio` (any chip with an AFIO peripheral) is already emitted by the
-    // `r.kind` loop above. `afio_h4` is emitted by the `{kind}_{version}`
-    // line whenever the chip's AFIO is `version: h4` — that's the gate that
-    // selects the AFR-style per-pin mux path (vs the central PCFR remap path
-    // used by every other ch32 AFIO version). Declare both so rustc doesn't
-    // warn `unexpected-cfg` on V0/V1/V2/V3/X0/L1/641/643 builds where
-    // `afio_h4` is intentionally unset.
-    println!("cargo:rustc-check-cfg=cfg(afio)");
-    println!("cargo:rustc-check-cfg=cfg(afio_h4)");
-
     // Whether the pinned PAC already carries an `Mco` enum for RCC_CFGR0.MCO.
     // rcc_v1 and rcc_v4x7 got it later than the others, so `src/rcc/mco.rs`
     // falls back to a local enum when this is unset. The probe reads the
     // generated IR, not the register file, so it tracks the PAC revision for
     // free and drops the fallback once the data catches up.
     println!("cargo:rustc-check-cfg=cfg(ch32_mco_enum)");
+    println!("cargo:rustc-check-cfg=cfg(ch32_data_h4_mco_pin)");
+    // The RCC loop below sets `mco` on chips with an MCO pin.
+    println!("cargo:rustc-check-cfg=cfg(mco)");
     if METADATA
         .peripherals
         .iter()
@@ -208,6 +220,14 @@ fn main() {
         Err(GetOneError::Multiple) => panic!("Multiple ch32xx Cargo features enabled"),
     };
 
+    let supports_time_driver = |name: &str| {
+        METADATA.peripherals.iter().any(|p| {
+            p.name == name
+                && p.registers
+                    .as_ref()
+                    .is_some_and(|r| r.kind == "timer" && matches!(r.block, "ADTM" | "GPTM" | "GPTM32"))
+        })
+    };
     let time_driver_singleton = match time_driver.as_ref().map(|x| x.as_ref()) {
         None => "",
         Some("tim1") => "TIM1",
@@ -225,8 +245,8 @@ fn main() {
                 "TIM10", "TIM9", "TIM8", "TIM1", //ADV
             ]
             .iter()
-            .find(|tim| singletons.contains(&tim.to_string()))
-            .expect("time-driver-any requested, but the chip doesn't have a TIMx for time driver")
+            .find(|tim| supports_time_driver(tim))
+            .expect("time-driver-any requested, but the chip has no supported timer")
         }
         _ => panic!("unknown time_driver {:?}", time_driver),
     };
@@ -235,7 +255,16 @@ fn main() {
         panic!("CH32V4x7 TIM time drivers are not supported yet; use the default SysTick driver");
     }
 
+    let embassy = env::var_os("CARGO_FEATURE_EMBASSY").is_some();
+    if chip_name.ends_with("_v5f") && embassy && time_driver_singleton.is_empty() {
+        panic!("a CH32H4 V5F image cannot use the SysTick time driver; enable a time-driver-timN feature");
+    }
+
     if !time_driver_singleton.is_empty() {
+        assert!(
+            supports_time_driver(time_driver_singleton),
+            "unsupported time-driver timer: {time_driver_singleton}"
+        );
         println!("cargo:rustc-cfg=time_driver_{}", time_driver_singleton.to_lowercase());
         println!("cargo:rustc-cfg=time_driver_timer");
     }
@@ -572,7 +601,6 @@ fn main() {
                         // `src/rcc/mco.rs` can drop its hand-written PB0 impl
                         // once the PAC carries the pin.
                         if h4 {
-                            println!("cargo:rustc-check-cfg=cfg(ch32_data_h4_mco_pin)");
                             println!("cargo:rustc-cfg=ch32_data_h4_mco_pin");
                         }
                         g.extend(quote! {

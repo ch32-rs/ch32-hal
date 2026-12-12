@@ -43,6 +43,8 @@ pub(super) enum Progress {
 pub(super) trait Engine {
     fn address(&self) -> u8;
     fn legacy(&self) -> bool;
+    // Only the async transfers wait on interrupts.
+    #[cfg_attr(not(feature = "embassy"), allow(dead_code))]
     fn interrupt_mask(&mut self) -> u32;
     fn step(&mut self, regs: crate::pac::i3c::I3c) -> Result<Progress, Error>;
 }

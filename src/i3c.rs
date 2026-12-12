@@ -28,7 +28,9 @@ use crate::dma::ChannelAndRequest;
 use crate::gpio::{AfType, AnyPin, OutputType, SealedPin, Speed};
 use crate::internal::drop::OnDrop;
 use crate::interrupt::typelevel::Interrupt;
-use crate::mode::{Async, Blocking, Mode};
+#[cfg(feature = "embassy")]
+use crate::mode::Async;
+use crate::mode::{Blocking, Mode};
 use crate::{interrupt, peripherals, Peri};
 
 #[path = "i3c/transfer.rs"]
@@ -149,7 +151,10 @@ pub struct I3c<'d, T: Instance, M: Mode> {
     sda: Peri<'d, AnyPin>,
     config: Config,
     needs_recovery: bool,
+    // Only the async transfers use DMA.
+    #[cfg_attr(not(feature = "embassy"), allow(dead_code))]
     tx_dma: Option<ChannelAndRequest<'d>>,
+    #[cfg_attr(not(feature = "embassy"), allow(dead_code))]
     rx_dma: Option<ChannelAndRequest<'d>>,
     _phantom: PhantomData<(&'d mut T, M)>,
 }

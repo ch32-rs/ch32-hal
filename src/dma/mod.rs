@@ -11,11 +11,11 @@ use crate::{impl_peripheral, interrupt};
 // dma_bdma covers the V0/V1/V2/V3 "single DMA + optional BDMA" controller
 // and the CH32H4 DMA1+DMA2. The register layout is the same; H4 only renames
 // the accessors and adds the DMAMUX, both handled inside the driver.
-#[cfg(any(bdma, dma))]
+#[cfg(dma)]
 mod dma_bdma;
 #[cfg(dma_v4x7)]
 mod dma_v4x7;
-#[cfg(any(bdma, dma))]
+#[cfg(dma)]
 pub use dma_bdma::*;
 
 pub mod word;
@@ -62,6 +62,7 @@ pub type Request = u8;
 /// channel that cannot carry it. It only exists as a bound: the mux slot is
 /// derived from the channel's controller and number, not from the type.
 #[cfg(ch32h4)]
+#[allow(private_bounds)]
 pub trait MuxChannel: SealedMuxChannel {}
 
 #[cfg(ch32h4)]

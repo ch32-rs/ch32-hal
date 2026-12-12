@@ -1,5 +1,5 @@
 #![no_std]
-#![allow(static_mut_refs, unexpected_cfgs)]
+#![allow(static_mut_refs)]
 
 use core::future::Future;
 
@@ -94,7 +94,6 @@ mod interrupt_ext;
 
 pub use crate::_generated::{peripherals, Peripherals};
 
-#[cfg(not(time_driver_systick))]
 pub mod delay;
 pub mod dma;
 

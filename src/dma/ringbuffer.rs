@@ -1,5 +1,3 @@
-#![cfg_attr(gpdma, allow(unused))]
-
 use core::future::poll_fn;
 use core::ops::Range;
 use core::sync::atomic::{compiler_fence, fence, Ordering};

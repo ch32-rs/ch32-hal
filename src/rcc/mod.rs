@@ -210,4 +210,6 @@ pub unsafe fn refresh(hse: Option<Hertz>) {
     rcc_impl::refresh_clocks(hse);
 }
 
-pub(crate) use shared::{apb_timer_clk, set_clocks};
+pub(crate) use shared::set_clocks;
+#[cfg(any(ch32v1, ch32l1, ch32v2, ch32v3, ch32f2, rcc_v4x7))]
+pub(crate) use shared::apb_timer_clk;

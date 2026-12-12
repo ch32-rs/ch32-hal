@@ -2,7 +2,7 @@
 #![macro_use]
 
 #[cfg_attr(eth_10m, path = "v10m/mod.rs")]
-#[cfg_attr(any(eth_v1, emac_v1), path = "v1/mod.rs")]
+#[cfg_attr(emac_v1, path = "v1/mod.rs")]
 mod _version;
 
 #[cfg(eth)]
