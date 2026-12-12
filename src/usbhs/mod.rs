@@ -1,11 +1,12 @@
 //! USBHS device mode peripheral driver
 //! Note that this currently only implements device mode
 //!
-//! Every transfer completes in the interrupt handler: it reads the shared status
+//! Transfers complete in the interrupt handler: it reads the shared status
 //! (`INT_ST`, `RX_LEN`) and releases `INT_FG` at once -- isochronous transactions ignore
 //! `INT_BUSY` and would overwrite them -- then records the result per endpoint and wakes
 //! the task. Bulk / interrupt endpoints keep flow control by answering NAK until their
-//! task has taken the data (OUT) or loaded the next packet (IN).
+//! task has taken the data (OUT) or loaded the next packet (IN). Clearing a halt also
+//! completes a packet that went through before it and that the interrupt hasn't handled.
 //!
 //! Isochronous endpoints run without a task in the loop:
 //! - OUT: a ring of [`ISO_OUT_SLOTS`] packet buffers. The interrupt points the endpoint's
@@ -116,9 +117,13 @@ pub(crate) struct EpState {
     /// the loaded packet went out
     pub(crate) ready: AtomicBool,
     pub(crate) len: AtomicU16,
-    /// bulk / interrupt: OUT -- a read is waiting (the endpoint answers ACK); IN -- a packet
-    /// is loaded
+    /// bulk / interrupt: OUT -- the endpoint takes the next packet (it answers ACK, or STALL
+    /// while halted): from enable, and from each read until a packet comes; IN -- a packet is
+    /// loaded
     pub(crate) armed: AtomicBool,
+    /// bulk / interrupt: halted (the host's SET_FEATURE ENDPOINT_HALT or `set_stall`): the
+    /// endpoint answers STALL, and a read / write armed meanwhile waits for the clear
+    pub(crate) stalled: AtomicBool,
     pub(crate) iso: AtomicBool,
     // isochronous ring: slot i at base + (i % slots) * stride; [tail, head) hold packets
     pub(crate) base: AtomicU32,
@@ -148,6 +153,7 @@ impl EpState {
         ready: AtomicBool::new(false),
         len: AtomicU16::new(0),
         armed: AtomicBool::new(false),
+        stalled: AtomicBool::new(false),
         iso: AtomicBool::new(false),
         base: AtomicU32::new(0),
         stride: AtomicU16::new(0),
@@ -167,6 +173,7 @@ impl EpState {
         self.last_frame.store(NO_FRAME, Ordering::Relaxed);
         self.ready.store(false, Ordering::Relaxed);
         self.armed.store(false, Ordering::Relaxed);
+        self.stalled.store(false, Ordering::Relaxed);
         self.head.store(0, Ordering::Relaxed);
         self.tail.store(0, Ordering::Relaxed);
         self.loaded.store(false, Ordering::Relaxed);
@@ -415,17 +422,21 @@ fn iso_in_complete(d: crate::pac::usbhs::Usbd, ep: usize) {
 }
 
 /// Bulk / interrupt / control: NAK before releasing the flag, so the next transaction
-/// waits for the task.
+/// waits for the task. A halted endpoint keeps answering STALL.
 fn nak_non_iso(d: crate::pac::usbhs::Usbd, st: ch32_metapac::usbhs::regs::IntSt) {
     let ep = st.endp() as usize;
     match st.token() {
         // bulk / interrupt: before knowing whether a packet went through (`toggled`), so the
         // next can't land on it
         UsbToken::OUT if (ep == 0 && st.tog_ok()) || (ep != 0 && !OUT_STATE[ep].iso.load(Ordering::Relaxed)) => {
-            d.ep_rx_ctrl(ep).modify(|w| w.set_mask_uep_r_res(EpRxResponse::NAK))
+            if !OUT_STATE[ep].stalled.load(Ordering::Relaxed) {
+                d.ep_rx_ctrl(ep).modify(|w| w.set_mask_uep_r_res(EpRxResponse::NAK))
+            }
         }
         UsbToken::IN if !IN_STATE[ep].iso.load(Ordering::Relaxed) => {
-            d.ep_tx_ctrl(ep).modify(|w| w.set_mask_uep_t_res(EpTxResponse::NAK))
+            if !IN_STATE[ep].stalled.load(Ordering::Relaxed) {
+                d.ep_tx_ctrl(ep).modify(|w| w.set_mask_uep_t_res(EpTxResponse::NAK))
+            }
         }
         _ => {}
     }
@@ -434,7 +445,8 @@ fn nak_non_iso(d: crate::pac::usbhs::Usbd, st: ch32_metapac::usbhs::regs::IntSt)
 /// A packet went through a bulk / interrupt endpoint (not EP0): the SIE flips its toggle on
 /// each one it accepts (OUT) or the host ACKs (IN). INT_ST's TOG_OK can't tell: the flag comes
 /// a little before the SIE goes free, and an entry that early reads it before it's final.
-/// Waits for the SIE. The entry NAKed the endpoint; a read / write still waiting gets it back.
+/// Waits for the SIE. Unless the endpoint is halted, the entry NAKed it, and a read / write still
+/// waiting gets ACK back.
 fn toggled(r: crate::pac::usbhs::Usb, d: crate::pac::usbhs::Usbd, ep: usize, dir: Direction) -> bool {
     let mut n = 0;
     while !r.mis_st().read().sie_free() && n < SIE_WAIT {
@@ -446,7 +458,7 @@ fn toggled(r: crate::pac::usbhs::Usb, d: crate::pac::usbhs::Usbd, ep: usize, dir
     };
     let tog = tog == EpTog::DATA1;
     if s.tog.load(Ordering::Relaxed) == tog {
-        if s.armed.load(Ordering::Relaxed) {
+        if s.armed.load(Ordering::Relaxed) && !s.stalled.load(Ordering::Relaxed) {
             match dir {
                 Direction::Out => d.ep_rx_ctrl(ep).modify(|w| w.set_mask_uep_r_res(EpRxResponse::ACK)),
                 Direction::In => d.ep_tx_ctrl(ep).modify(|w| w.set_mask_uep_t_res(EpTxResponse::ACK)),
@@ -1078,61 +1090,85 @@ pub(crate) fn state(addr: EndpointAddress) -> &'static EpState {
     }
 }
 
-/// Sets or clears the STALL handshake of an endpoint, for the bus and the
-/// endpoint alike.
+/// Halt (`stalled`) or clear the halt of a bulk / interrupt endpoint; control and isochronous
+/// endpoints have no halt and ignore it. Halted, the endpoint answers STALL, and a read / write
+/// armed before or during the halt waits for the clear: an IN packet keeps its data and length
+/// and goes out after it. Clearing restarts the toggle at DATA0, halted or not (USB 2.0, 9.4.5),
+/// and answers ACK again if a read / write is armed. A packet that went through before the clear
+/// but that the interrupt hasn't counted yet (the hardware toggle moved on from `tog`) would be
+/// hidden from `toggled` by DATA0, so it is counted here: an IN one always, an OUT one while its
+/// flag is still pending and INT_ST shows it (its length is in RX_LEN only then).
 fn set_endpoint_stalled<T: Instance>(ep_addr: EndpointAddress, stalled: bool) {
     let index = ep_addr.index();
-    let d = T::dregs();
     let s = state(ep_addr);
-    let iso = s.iso.load(Ordering::Relaxed);
-    critical_section::with(|_| match (ep_addr.direction(), stalled) {
-        (Direction::Out, true) => d
-            .ep_rx_ctrl(index)
-            .modify(|v| v.set_mask_uep_r_res(EpRxResponse::STALL)),
-        (Direction::In, true) => {
-            d.ep_t_len(index).write(|v| v.set_len(0));
-            d.ep_tx_ctrl(index)
-                .modify(|v| v.set_mask_uep_t_res(EpTxResponse::STALL));
+    if index == 0 || s.iso.load(Ordering::Relaxed) {
+        return;
+    }
+    let r = T::regs();
+    let d = T::dregs();
+    let dir = ep_addr.direction();
+    critical_section::with(|_| {
+        s.stalled.store(stalled, Ordering::Relaxed);
+        if stalled {
+            match dir {
+                Direction::Out => d.ep_rx_ctrl(index).modify(|w| w.set_mask_uep_r_res(EpRxResponse::STALL)),
+                Direction::In => d.ep_tx_ctrl(index).modify(|w| w.set_mask_uep_t_res(EpTxResponse::STALL)),
+            }
+            return;
         }
-        (Direction::Out, false) => {
-            s.tog.store(false, Ordering::Relaxed);
-            d.ep_rx_ctrl(index).write(|v| {
-                // a read still waiting stays armed (or it would NAK forever)
-                v.set_mask_uep_r_res(if iso {
-                    EpRxResponse::NYET
-                } else if s.armed.load(Ordering::Relaxed) {
-                    EpRxResponse::ACK
-                } else {
-                    EpRxResponse::NAK
-                });
-                v.set_mask_uep_r_tog(EpTog::DATA0);
-                v.set_r_tog_auto(index != 0 && !iso);
-            })
+        // no new transaction while looking for a packet the interrupt hasn't counted; one already
+        // on the bus ends first, and moves the toggle if it goes through
+        match dir {
+            Direction::Out => d.ep_rx_ctrl(index).modify(|w| w.set_mask_uep_r_res(EpRxResponse::NAK)),
+            Direction::In => d.ep_tx_ctrl(index).modify(|w| w.set_mask_uep_t_res(EpTxResponse::NAK)),
         }
-        (Direction::In, false) => {
-            s.tog.store(false, Ordering::Relaxed);
-            d.ep_tx_ctrl(index).write(|v| {
-                v.set_mask_uep_t_res(if iso { TX_RES_ISO } else { EpTxResponse::NAK });
-                v.set_mask_uep_t_tog(EpTog::DATA0);
-                v.set_t_tog_auto(index != 0 && !iso);
-            })
+        let mut n = 0;
+        while !r.mis_st().read().sie_free() && n < SIE_WAIT {
+            n += 1;
+        }
+        let tog = match dir {
+            Direction::Out => d.ep_rx_ctrl(index).read().mask_uep_r_tog(),
+            Direction::In => d.ep_tx_ctrl(index).read().mask_uep_t_tog(),
+        };
+        if (tog == EpTog::DATA1) != s.tog.load(Ordering::Relaxed) {
+            // IN: the host took the loaded packet. OUT: its length is RX_LEN while its flag is
+            // pending and INT_ST shows it (as the entry reads them); otherwise its entry went to
+            // another token and it is lost, as it would be without the clear
+            let counted = match dir {
+                Direction::In => true,
+                Direction::Out => {
+                    let st = r.int_st().read();
+                    let pending =
+                        r.int_fg().read().transfer() && st.token() == UsbToken::OUT && st.endp() as usize == index;
+                    if pending {
+                        s.len.store(r.rx_len().read(), Ordering::Relaxed);
+                    }
+                    pending
+                }
+            };
+            if counted {
+                s.armed.store(false, Ordering::Relaxed);
+                s.ready.store(true, Ordering::Release);
+                s.waker.wake();
+            }
+        }
+        s.tog.store(false, Ordering::Relaxed);
+        let armed = s.armed.load(Ordering::Relaxed);
+        match dir {
+            Direction::Out => d.ep_rx_ctrl(index).modify(|w| {
+                w.set_mask_uep_r_tog(EpTog::DATA0);
+                w.set_mask_uep_r_res(if armed { EpRxResponse::ACK } else { EpRxResponse::NAK });
+            }),
+            Direction::In => d.ep_tx_ctrl(index).modify(|w| {
+                w.set_mask_uep_t_tog(EpTog::DATA0);
+                w.set_mask_uep_t_res(if armed { EpTxResponse::ACK } else { EpTxResponse::NAK });
+            }),
         }
     });
-    if !stalled && ep_addr.direction() == Direction::In && !iso {
-        // a write waiting on the stalled endpoint finishes (its data is dropped)
-        s.armed.store(false, Ordering::Relaxed);
-        s.ready.store(true, Ordering::Release);
-    }
-    s.waker.wake();
 }
 
-fn is_endpoint_stalled<T: Instance>(ep_addr: EndpointAddress) -> bool {
-    let index = ep_addr.index();
-    let d = T::dregs();
-    match ep_addr.direction() {
-        Direction::Out => d.ep_rx_ctrl(index).read().mask_uep_r_res() == EpRxResponse::STALL,
-        Direction::In => d.ep_tx_ctrl(index).read().mask_uep_t_res() == EpTxResponse::STALL,
-    }
+fn is_endpoint_stalled(ep_addr: EndpointAddress) -> bool {
+    state(ep_addr).stalled.load(Ordering::Relaxed)
 }
 
 impl<'d, T: Instance, const NR_EP: usize, const SIZE: usize> embassy_usb_driver::Driver<'d>
@@ -1382,7 +1418,7 @@ impl<'d, T: Instance> embassy_usb_driver::Bus for Bus<'d, T> {
     }
 
     fn endpoint_is_stalled(&mut self, ep_addr: EndpointAddress) -> bool {
-        is_endpoint_stalled::<T>(ep_addr)
+        is_endpoint_stalled(ep_addr)
     }
 
     async fn remote_wakeup(&mut self) -> Result<(), Unsupported> {
