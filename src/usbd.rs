@@ -196,38 +196,106 @@ struct EndpointBuffer<T: Instance> {
 impl<T: Instance> EndpointBuffer<T> {
     fn read(&mut self, buf: &mut [u8]) {
         assert!(buf.len() <= self.len as usize);
-        for i in 0..(buf.len() + USBRAM_ALIGN - 1) / USBRAM_ALIGN {
-            let val = USBRAM.mem(self.addr as usize / USBRAM_ALIGN + i).read();
-            let n = USBRAM_ALIGN.min(buf.len() - i * USBRAM_ALIGN);
-            buf[i * USBRAM_ALIGN..][..n].copy_from_slice(&val.to_le_bytes()[..n]);
+        let base = self.addr as usize / USBRAM_ALIGN;
+        for (i, chunk) in buf.chunks_mut(USBRAM_ALIGN).enumerate() {
+            let val = USBRAM.mem(base + i).read();
+            chunk.copy_from_slice(&val.to_le_bytes()[..chunk.len()]);
         }
     }
 
     fn write(&mut self, buf: &[u8]) {
         assert!(buf.len() <= self.len as usize);
-        for i in 0..(buf.len() + USBRAM_ALIGN - 1) / USBRAM_ALIGN {
+        let base = self.addr as usize / USBRAM_ALIGN;
+        for (i, chunk) in buf.chunks(USBRAM_ALIGN).enumerate() {
             let mut val = [0u8; USBRAM_ALIGN];
-            let n = USBRAM_ALIGN.min(buf.len() - i * USBRAM_ALIGN);
-            val[..n].copy_from_slice(&buf[i * USBRAM_ALIGN..][..n]);
-
-            let val = u16::from_le_bytes(val);
-            USBRAM.mem(self.addr as usize / USBRAM_ALIGN + i).write_value(val);
+            val[..chunk.len()].copy_from_slice(chunk);
+            USBRAM.mem(base + i).write_value(u16::from_le_bytes(val));
         }
     }
 }
 
 #[derive(Debug, Clone, Copy)]
-// #[cfg_attr(feature = "defmt", derive(defmt::Format))]
-struct EndpointData {
-    ep_type: EndpointType, // only valid if used_in || used_out
-    used_in: bool,
-    used_out: bool,
+enum Dirs {
+    In,
+    Out,
+    Both,
+}
+
+impl Dirs {
+    fn from_dir(dir: Direction) -> Self {
+        match dir {
+            Direction::In => Self::In,
+            Direction::Out => Self::Out,
+        }
+    }
+
+    fn contains(self, dir: Direction) -> bool {
+        matches!(
+            (self, dir),
+            (Self::Both, _) | (Self::In, Direction::In) | (Self::Out, Direction::Out)
+        )
+    }
+
+    fn add(self, dir: Direction) -> Self {
+        assert!(!self.contains(dir));
+        Self::Both
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum EndpointSlot {
+    Unused,
+    /// Isochronous endpoints are double-buffered and forced unidirectional.
+    Iso,
+    Shared { ep_type: EndpointType, dirs: Dirs },
+}
+
+impl EndpointSlot {
+    fn is_available(&self, dir: Direction, ep_type: EndpointType) -> bool {
+        match *self {
+            Self::Unused => true,
+            Self::Iso => false,
+            Self::Shared {
+                ep_type: existing,
+                dirs,
+            } => existing == ep_type && !dirs.contains(dir),
+        }
+    }
+
+    fn allocate(&mut self, dir: Direction, ep_type: EndpointType) {
+        *self = match *self {
+            Self::Unused if ep_type == EndpointType::Isochronous => Self::Iso,
+            Self::Unused => Self::Shared {
+                ep_type,
+                dirs: Dirs::from_dir(dir),
+            },
+            Self::Shared {
+                ep_type: existing,
+                dirs,
+            } => {
+                assert_eq!(existing, ep_type);
+                Self::Shared {
+                    ep_type: existing,
+                    dirs: dirs.add(dir),
+                }
+            }
+            Self::Iso => panic!("isochronous endpoint slot already allocated"),
+        };
+    }
+
+    fn ep_type(&self) -> Option<EndpointType> {
+        match *self {
+            Self::Unused => None,
+            Self::Iso => Some(EndpointType::Isochronous),
+            Self::Shared { ep_type, .. } => Some(ep_type),
+        }
+    }
 }
 
 /// USB driver.
 pub struct Driver<'d, T: Instance> {
     phantom: PhantomData<&'d mut T>,
-    alloc: [EndpointData; EP_COUNT],
+    alloc: [EndpointSlot; EP_COUNT],
     ep_mem_free: u16, // first free address in EP mem, in bytes.
 }
 
@@ -277,11 +345,7 @@ impl<'d, T: Instance> Driver<'d, T> {
 
         Self {
             phantom: PhantomData,
-            alloc: [EndpointData {
-                ep_type: EndpointType::Bulk,
-                used_in: false,
-                used_out: false,
-            }; EP_COUNT],
+            alloc: [EndpointSlot::Unused; EP_COUNT],
             ep_mem_free: EP_COUNT as u16 * 8, // for each EP, 4 regs, so 8 bytes
         }
     }
@@ -301,27 +365,9 @@ impl<'d, T: Instance> Driver<'d, T> {
             return false; // EP0 is reserved for control
         }
 
-        let ep = match self.alloc.get(index) {
-            Some(ep) => ep,
-            None => return false,
-        };
-
-        let used = ep.used_out || ep.used_in;
-
-        if used && ep.ep_type == EndpointType::Isochronous {
-            // Isochronous endpoints are always double-buffered.
-            // Their corresponding endpoint/channel registers are forced to be unidirectional.
-            // Do not reuse this index.
-            // FIXME: Bulk endpoints can be double buffered, but are not in the current implementation.
-            return false;
-        }
-
-        let used_dir = match D::dir() {
-            Direction::Out => ep.used_out,
-            Direction::In => ep.used_in,
-        };
-
-        !used || (ep.ep_type == ep_type && !used_dir)
+        self.alloc
+            .get(index)
+            .is_some_and(|ep| ep.is_available(D::dir(), ep_type))
     }
 
     fn alloc_endpoint<D: Dir>(
@@ -340,18 +386,11 @@ impl<'d, T: Instance> Driver<'d, T> {
             (0..self.alloc.len()).find(|&i| self.is_endpoint_available::<D>(i, ep_type))
         };
 
-        let (index, ep) = match index {
-            Some(i) => (i, &mut self.alloc[i]),
-            None => return Err(EndpointAllocError),
-        };
-
-        ep.ep_type = ep_type;
+        let index = index.ok_or(EndpointAllocError)?;
+        self.alloc[index].allocate(D::dir(), ep_type);
 
         let buf = match D::dir() {
             Direction::Out => {
-                assert!(!ep.used_out);
-                ep.used_out = true;
-
                 let (len, len_bits) = calc_out_len(max_packet_size);
                 let addr = self.alloc_ep_mem(len);
 
@@ -364,9 +403,6 @@ impl<'d, T: Instance> Driver<'d, T> {
                 }
             }
             Direction::In => {
-                assert!(!ep.used_in);
-                ep.used_in = true;
-
                 let len = align_len_up(max_packet_size);
                 let addr = self.alloc_ep_mem(len);
 
@@ -441,10 +477,8 @@ impl<'d, T: Instance> driver::Driver<'d> for Driver<'d, T> {
             T::Interrupt::enable();
         }
 
-        let mut ep_types = [EpType::BULK; EP_COUNT - 1];
-        for i in 1..EP_COUNT {
-            ep_types[i - 1] = convert_type(self.alloc[i].ep_type);
-        }
+        let ep_types =
+            core::array::from_fn(|i| convert_type(self.alloc[i + 1].ep_type().unwrap_or(EndpointType::Bulk)));
 
         (
             Bus {
