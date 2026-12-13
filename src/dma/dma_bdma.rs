@@ -429,6 +429,9 @@ impl AnyChannel {
     }
 
     fn start(&self) {
+        // The CPU's earlier memory writes, such as the data a memory-to-peripheral transfer sends,
+        // must be done before the channel can read them (the V4x7 DMA's `start` has the same fence).
+        fence(Ordering::SeqCst);
         let info = self.info();
         match self.info().dma {
             DmaInfo::Dma(r) => {
