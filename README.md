@@ -113,7 +113,6 @@ The linker script expects the **default RAM size** for each chip. Check your chi
 
 This section lists some key items that are not implemented yet. And should be noted when using this crate.
 
-- PLL2 for CH32V3
 - DMA2 for CH32V3 (requires special handling of high DMA channels)
 
 ### Coming New Chips - Help Wanted
