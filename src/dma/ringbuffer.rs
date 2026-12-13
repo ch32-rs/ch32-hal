@@ -453,6 +453,12 @@ impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
     ///
     /// Before the DMA is started, nothing would free space: fails, writing nothing, if `buffer`
     /// does not fit in the free space.
+    ///
+    /// Between writes it waits for the DMA's half-transfer and transfer-complete interrupts, then
+    /// looks again: a wake may find too little room, and it waits again. It writes twice at most per
+    /// poll and asks to be polled again if room is left. If the peripheral stops asking for data,
+    /// nothing wakes it, except on the CH32V003 and CH32V203: their DMA stops while the core
+    /// sleeps, so it polls again at once for as long as it waits.
     pub async fn write_exact(&mut self, dma: &mut impl DmaCtrl, buffer: &[W]) -> Result<usize, OverrunError> {
         if self.ready {
             let cap = self.cap();
@@ -469,17 +475,29 @@ impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
 
             compiler_fence(Ordering::SeqCst);
 
-            match self.write(dma, &buffer[written_data..buffer_len]) {
-                Ok((len, remaining)) => {
-                    written_data += len;
-                    if written_data == buffer_len {
-                        Poll::Ready(Ok(remaining))
-                    } else {
-                        Poll::Pending
+            // Write again if there is room: the DMA may make some during a write, and the interrupts
+            // that wake this task may not come before it has made more. Twice at most, then poll
+            // again: a DMA that keeps making room must not keep the executor here.
+            for _ in 0..2 {
+                match self.write(dma, &buffer[written_data..buffer_len]) {
+                    Ok((len, remaining)) => {
+                        written_data += len;
+                        if written_data == buffer_len {
+                            return Poll::Ready(Ok(remaining));
+                        }
+                        if remaining == 0 {
+                            // As in `Transfer::poll`: on the CH32V003 and CH32V203 the DMA makes
+                            // no progress while the core sleeps, so poll again at once.
+                            #[cfg(any(ch32v003, ch32v203))]
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
                     }
+                    Err(e) => return Poll::Ready(Err(e)),
                 }
-                Err(e) => Poll::Ready(Err(e)),
             }
+            cx.waker().wake_by_ref();
+            Poll::Pending
         })
         .await
     }

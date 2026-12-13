@@ -1157,9 +1157,10 @@ impl<'a, W: Word> WritableRingBuffer<'a, W> {
     /// does. If the future is dropped before it completes, the elements already written stay in
     /// the buffer and their number is lost; call `write` in a loop to keep count. Before
     /// [`start`](Self::start), nothing would free space: fails, writing nothing, if `buffer` does
-    /// not fit in the free space. It is woken at the half-transfer and transfer-complete
-    /// interrupts: if the peripheral stops asking for data in between, it waits until something
-    /// else wakes it.
+    /// not fit in the free space. Between writes it waits for the half-transfer and
+    /// transfer-complete interrupts and looks again (a wake may find too little room); if the
+    /// peripheral stops asking for data, nothing wakes it, except on the CH32V003 and CH32V203,
+    /// where it polls again at once while it waits.
     pub async fn write_exact(&mut self, buffer: &[W]) -> Result<usize, OverrunError> {
         self.ringbuf
             .write_exact(&mut DmaCtrlImpl(self.channel.reborrow()), buffer)
