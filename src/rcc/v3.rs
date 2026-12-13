@@ -1,6 +1,6 @@
 //! CH32V2, CH32V3
 use core::ops::{self, Div};
-#[cfg(any(eth_v1, emac_v1))]
+#[cfg(d8c)]
 use core::sync::atomic::{AtomicU32, Ordering};
 
 pub use crate::pac::rcc::vals::{
@@ -625,8 +625,60 @@ pub(crate) unsafe fn init(config: Config) {
     refresh_clocks(config.hse.map(|h| h.freq));
 }
 
+/// HSE frequency last given to `init` or `refresh`, 0 when unknown. PLL3 runs only from the HSE:
+/// its frequency cannot be read back without it.
+#[cfg(all(d8c, any(i2s_spi2, i2s_spi3)))]
+static HSE_HZ: AtomicU32 = AtomicU32::new(0);
+
 pub(crate) unsafe fn refresh_clocks(hse: Option<Hertz>) {
-    super::set_clocks(clocks_from_registers(hse));
+    // Read first: a refusal (an HSE frequency needed but not given) changes nothing.
+    let clocks = clocks_from_registers(hse);
+    #[cfg(all(d8c, any(i2s_spi2, i2s_spi3)))]
+    HSE_HZ.store(hse.map_or(0, |hse| hse.0), Ordering::Relaxed);
+    super::set_clocks(clocks);
+}
+
+/// Clock of I2S2 (reference manual §3.3.5.8 and §20.3.3): SYSCLK, or on chips with PLL3 the PLL3
+/// VCO (twice the PLL3 output) when [`Pllx::i2s2_src`] selects it. It is not PCLK1, the clock of
+/// the SPI2 block.
+///
+/// `None` when I2S2 runs from PLL3 but PLL3 is not locked, or the HSE frequency is unknown: pass it
+/// in [`Config::hse`] or to [`refresh`](super::refresh).
+#[cfg(i2s_spi2)]
+pub fn i2s2_frequency() -> Option<Hertz> {
+    #[cfg(d8c)]
+    if RCC.cfgr2().read().i2s2src() {
+        return pll3_vco_frequency();
+    }
+    Some(super::clocks().sysclk)
+}
+
+/// Clock of I2S3 (reference manual §3.3.5.8 and §20.3.3): SYSCLK, or on chips with PLL3 the PLL3
+/// VCO (twice the PLL3 output) when [`Pllx::i2s3_src`] selects it. It is not PCLK1, the clock of
+/// the SPI3 block.
+///
+/// `None` when I2S3 runs from PLL3 but PLL3 is not locked, or the HSE frequency is unknown: pass it
+/// in [`Config::hse`] or to [`refresh`](super::refresh).
+#[cfg(i2s_spi3)]
+pub fn i2s3_frequency() -> Option<Hertz> {
+    #[cfg(d8c)]
+    if RCC.cfgr2().read().i2s3src() {
+        return pll3_vco_frequency();
+    }
+    Some(super::clocks().sysclk)
+}
+
+/// The PLL3 VCO, twice the PLL3 output, if PLL3 is locked and the HSE frequency is known.
+#[cfg(all(d8c, any(i2s_spi2, i2s_spi3)))]
+fn pll3_vco_frequency() -> Option<Hertz> {
+    let hse = HSE_HZ.load(Ordering::Relaxed);
+    if hse == 0 || !RCC.ctlr().read().pll3rdy() {
+        return None;
+    }
+    let cfgr2 = RCC.cfgr2().read();
+    let pll3 = pllx_rate(Hertz(hse), cfgr2.prediv2(), cfgr2.pll3mul());
+    // Twice the PLL3 output, rounded down once
+    Some(pll3.mul_x2(4).hertz())
 }
 
 fn clocks_from_registers(hse: Option<Hertz>) -> super::Clocks {

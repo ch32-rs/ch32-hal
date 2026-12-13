@@ -85,10 +85,17 @@ fn main() {
     }
 
     // Add peripheral cfg flags on the fly
+    //
+    // `i2s_spi2`/`i2s_spi3`: the v3 SPI blocks that also work as I2S, told by their I2S
+    // word-select (WS) pin. The CH32V4x7 SPI is another register block (`spi_v4x7`).
+    println!("cargo:rustc-check-cfg=cfg(i2s_spi2, i2s_spi3)");
     for p in METADATA.peripherals {
         if let Some(r) = &p.registers {
             println!("cargo:rustc-cfg={}", r.kind);
             println!("cargo:rustc-cfg={}_{}", r.kind, r.version);
+            if r.kind == "spi" && r.version == "v3" && p.pins.iter().any(|pin| pin.signal == "WS") {
+                println!("cargo:rustc-cfg=i2s_{}", p.name.to_ascii_lowercase());
+            }
         }
     }
 

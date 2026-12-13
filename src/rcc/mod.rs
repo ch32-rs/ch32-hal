@@ -15,7 +15,8 @@
 //! ([`Clocks::v3f`], [`Clocks::v5f`]); there is no separate `core_clocks()`.
 //!
 //! Pass the board HSE crystal frequency to [`refresh`] whenever SYSCLK can be sourced from HSE
-//! or PLL fed by HSE (same requirement as `HSE_VALUE` in the WCH C SDK).
+//! or PLL fed by HSE (same requirement as `HSE_VALUE` in the WCH C SDK). On chips with PLL2 and
+//! PLL3, pass it too when they run: an I2S clock taken from PLL3 is computed from it.
 
 use crate::time::Hertz;
 
