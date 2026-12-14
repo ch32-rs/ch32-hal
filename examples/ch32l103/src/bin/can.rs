@@ -59,6 +59,6 @@ async fn main(_spawner: Spawner) -> ! {
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
-    println!("panic: {:?}", _info);
+    println!("panic: {}", _info);
     loop {}
 }
