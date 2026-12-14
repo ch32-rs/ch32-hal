@@ -86,6 +86,9 @@ fn SysTick() {
 }
 
 impl Driver for SystickDriver {
+    // Out of line: with LTO, the conversion's multiplications can otherwise be copied into
+    // `Instant::now()` call sites.
+    #[inline(never)]
     fn now(&self) -> u64 {
         critical_section::with(|cs| {
             let mut state = self.state.borrow(cs).borrow_mut();
