@@ -21,12 +21,13 @@ impl<'d, T: Instance, M: Mode> I2c<'d, T, M, Master> {
     ///
     /// The bus timing and timeout configured by the constructor are kept; only
     /// the own address and the slave control bits are reprogrammed.
-    pub fn into_slave(self, slave_config: SlaveConfig) -> Result<I2c<'d, T, M, Slave>, Error> {
+    pub fn into_slave(mut self, slave_config: SlaveConfig) -> Result<I2c<'d, T, M, Slave>, Error> {
         slave_config.validate()?;
         Self::init_slave(slave_config);
 
         Ok(I2c {
-            dma: self.dma,
+            tx_dma: self.tx_dma.take(),
+            rx_dma: self.rx_dma.take(),
             #[cfg(feature = "embassy")]
             timeout: self.timeout,
             pins: self.pins,
@@ -47,7 +48,7 @@ impl<'d, T: Instance> I2c<'d, T, Blocking, Slave> {
         config: Config,
         slave_config: SlaveConfig,
     ) -> Result<Self, Error> {
-        I2c::<'d, T, Blocking, Master>::new_inner(peri, scl, sda, None, freq, config).into_slave(slave_config)
+        I2c::<'d, T, Blocking, Master>::new_inner(peri, scl, sda, None, None, freq, config).into_slave(slave_config)
     }
 
     /// Block until the master addresses this slave.
@@ -202,9 +203,16 @@ impl<'d, T: Instance> I2c<'d, T, Async, Slave> {
         config: Config,
         slave_config: SlaveConfig,
     ) -> Result<Self, Error> {
-        let slave = I2c::<'d, T, Async, Master>::new_inner(peri, scl, sda, None, freq, config)
+        use crate::interrupt::typelevel::Interrupt;
+
+        let slave = I2c::<'d, T, Async, Master>::new_inner(peri, scl, sda, None, None, freq, config)
             .into_slave(slave_config)?;
-        I2c::<'d, T, Async, Master>::enable_interrupts();
+
+        T::EventInterrupt::unpend();
+        T::ErrorInterrupt::unpend();
+        unsafe { T::EventInterrupt::enable() };
+        unsafe { T::ErrorInterrupt::enable() };
+
         Ok(slave)
     }
 
@@ -226,16 +234,17 @@ impl<'d, T: Instance> I2c<'d, T, Async, Slave> {
         config: Config,
         slave_config: SlaveConfig,
     ) -> Result<Self, Error> {
-        let slave = I2c::<'d, T, Async, Master>::new_inner(
-            peri,
-            scl,
-            sda,
-            Some(DmaChannels::new(tx_dma, rx_dma)),
-            freq,
-            config,
-        )
-        .into_slave(slave_config)?;
-        I2c::<'d, T, Async, Master>::enable_interrupts();
+        use crate::interrupt::typelevel::Interrupt;
+
+        let slave =
+            I2c::<'d, T, Async, Master>::new_inner(peri, scl, sda, new_dma!(tx_dma), new_dma!(rx_dma), freq, config)
+                .into_slave(slave_config)?;
+
+        T::EventInterrupt::unpend();
+        T::ErrorInterrupt::unpend();
+        unsafe { T::EventInterrupt::enable() };
+        unsafe { T::ErrorInterrupt::enable() };
+
         Ok(slave)
     }
 
@@ -285,9 +294,10 @@ impl<'d, T: Instance> I2c<'d, T, Async, Slave> {
 
     /// Receive bytes from a write transaction.
     pub async fn respond_to_write(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
-        match self.dma.as_mut() {
-            Some(dma) => Self::respond_to_write_dma(&mut dma.rx, buf).await,
-            None => self.respond_to_write_irq(buf).await,
+        if self.rx_dma.is_some() {
+            self.respond_to_write_dma(buf).await
+        } else {
+            self.respond_to_write_irq(buf).await
         }
     }
 
@@ -356,9 +366,10 @@ impl<'d, T: Instance> I2c<'d, T, Async, Slave> {
 
     /// Transmit bytes for a read transaction.
     pub async fn respond_to_read(&mut self, data: &[u8]) -> Result<SendStatus, Error> {
-        match self.dma.as_mut() {
-            Some(dma) => Self::respond_to_read_dma(&mut dma.tx, data).await,
-            None => self.respond_to_read_irq(data).await,
+        if self.tx_dma.is_some() {
+            self.respond_to_read_dma(data).await
+        } else {
+            self.respond_to_read_irq(data).await
         }
     }
 
@@ -416,7 +427,7 @@ impl<'d, T: Instance> I2c<'d, T, Async, Slave> {
         result
     }
 
-    async fn respond_to_write_dma(rx_dma: &mut ChannelAndRequest<'d>, buf: &mut [u8]) -> Result<usize, Error> {
+    async fn respond_to_write_dma(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
         let total = buf.len();
         let on_drop = OnDrop::new(Self::abort_slave_transfer);
 
@@ -429,13 +440,13 @@ impl<'d, T: Instance> I2c<'d, T, Async, Slave> {
         if total == 0 {
             T::regs().ctlr2().modify(|w| w.set_dmaen(false));
             on_drop.defuse();
-            Self::drain_excess_bytes().await?;
+            self.drain_excess_bytes().await?;
             return Ok(0);
         }
 
         let mut transfer = unsafe {
             let src = T::regs().datar().as_ptr().cast();
-            rx_dma.read(src, buf, Default::default())
+            self.rx_dma.as_mut().unwrap().read(src, buf, Default::default())
         };
 
         T::regs().ctlr2().modify(|w| {
@@ -500,14 +511,14 @@ impl<'d, T: Instance> I2c<'d, T, Async, Slave> {
         if buffer_full {
             // The master is still sending; acknowledge and discard until it
             // ends the transaction.
-            Self::drain_excess_bytes().await?;
+            self.drain_excess_bytes().await?;
             Ok(total)
         } else {
             Ok(received)
         }
     }
 
-    async fn respond_to_read_dma(tx_dma: &mut ChannelAndRequest<'d>, data: &[u8]) -> Result<SendStatus, Error> {
+    async fn respond_to_read_dma(&mut self, data: &[u8]) -> Result<SendStatus, Error> {
         let total = data.len();
         let on_drop = OnDrop::new(Self::abort_slave_transfer);
 
@@ -520,13 +531,13 @@ impl<'d, T: Instance> I2c<'d, T, Async, Slave> {
         if total == 0 {
             T::regs().ctlr2().modify(|w| w.set_dmaen(false));
             on_drop.defuse();
-            Self::send_padding_bytes().await?;
+            self.send_padding_bytes().await?;
             return Ok(SendStatus::Done);
         }
 
         let mut transfer = unsafe {
             let dst = T::regs().datar().as_ptr().cast();
-            tx_dma.write(data, dst, Default::default())
+            self.tx_dma.as_mut().unwrap().write(data, dst, Default::default())
         };
 
         T::regs().ctlr2().modify(|w| {
@@ -589,7 +600,7 @@ impl<'d, T: Instance> I2c<'d, T, Async, Slave> {
 
         if dma_done {
             // The DMA only filled DR; the master may still be clocking bytes.
-            Self::send_padding_bytes().await?;
+            self.send_padding_bytes().await?;
             Ok(SendStatus::Done)
         } else {
             Ok(Self::send_status(total, sent))
@@ -597,7 +608,7 @@ impl<'d, T: Instance> I2c<'d, T, Async, Slave> {
     }
 
     /// Drain bytes after the receive buffer is full.
-    async fn drain_excess_bytes() -> Result<(), Error> {
+    async fn drain_excess_bytes(&mut self) -> Result<(), Error> {
         let on_drop = OnDrop::new(Self::abort_slave_transfer);
 
         let result = poll_fn(|cx| {
@@ -638,7 +649,7 @@ impl<'d, T: Instance> I2c<'d, T, Async, Slave> {
     }
 
     /// Send `0x00` padding after the transmit buffer is exhausted.
-    async fn send_padding_bytes() -> Result<(), Error> {
+    async fn send_padding_bytes(&mut self) -> Result<(), Error> {
         let on_drop = OnDrop::new(Self::abort_slave_transfer);
 
         let result = poll_fn(|cx| {
