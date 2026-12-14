@@ -19,7 +19,7 @@
 //! - [ ] Bulk Out / In (expected to work, not yet tested on L103)
 //!
 //! Other Features:
-//! - [ ] Set / get endpoint stall
+//! - [x] Set / get endpoint stall (not yet tested on L103)
 //! - [ ] Remote wakeup
 
 use core::future::poll_fn;
@@ -28,7 +28,10 @@ use core::task::Poll;
 
 use bitmaps::Bitmap;
 use embassy_sync::waitqueue::AtomicWaker;
-use embassy_usb_driver::{Direction, EndpointAddress, EndpointInfo, EndpointType, Event};
+use embassy_usb_driver::{
+    Direction, EndpointAddress, EndpointDisabledError, EndpointError, EndpointInfo, EndpointInterval, EndpointType,
+    Event,
+};
 use endpoint::{ControlPipe, Endpoint};
 
 use crate::gpio::{AFType, Speed};
@@ -85,6 +88,55 @@ pub(crate) fn endpoint_set_enabled(regs: crate::pac::usb::Usbd, ep: usize, dir: 
     }
 }
 
+/// Tells if the control transfer in progress can no longer complete: the host sent a new SETUP,
+/// reset the bus, or the bus was suspended. The flags stay set for `Bus::poll` to report.
+pub(crate) fn control_aborted(regs: crate::pac::usb::Usbd) -> bool {
+    let int_fg = regs.int_fg().read();
+    int_fg.bus_rst() || int_fg.suspend() || (int_fg.transfer() && is_setup(regs.int_st().read()))
+}
+
+/// Sets or clears the STALL handshake of a non-control endpoint. Clearing restarts the data toggle
+/// at DATA0, halted or not. A transfer in progress stays armed, or arms again once the halt is
+/// cleared.
+pub(crate) fn endpoint_set_stalled(regs: crate::pac::usb::Usbd, addr: EndpointAddress, stalled: bool) {
+    let ep = addr.index();
+    if ep == 0 || ep >= MAX_NR_EP {
+        return;
+    }
+    let was_stalled = endpoint_is_stalled(regs, addr);
+    regs.uep_ctrl(ep).modify(|v| match addr.direction() {
+        Direction::In => {
+            v.set_t_tog(false);
+            if stalled {
+                v.set_mask_t_res(EpTxResponse::STALL);
+            } else if was_stalled {
+                v.set_mask_t_res(EpTxResponse::NAK);
+            }
+        }
+        Direction::Out => {
+            v.set_mask_r_tog(false);
+            if stalled {
+                v.set_mask_r_res(EpRxResponse::STALL);
+            } else if was_stalled {
+                v.set_mask_r_res(EpRxResponse::NAK);
+            }
+        }
+    });
+    EP_WAKERS[ep].wake();
+}
+
+pub(crate) fn endpoint_is_stalled(regs: crate::pac::usb::Usbd, addr: EndpointAddress) -> bool {
+    let ep = addr.index();
+    if ep == 0 || ep >= MAX_NR_EP {
+        return false;
+    }
+    let ctrl = regs.uep_ctrl(ep).read();
+    match addr.direction() {
+        Direction::In => ctrl.mask_t_res() == EpTxResponse::STALL,
+        Direction::Out => ctrl.mask_r_res() == EpRxResponse::STALL,
+    }
+}
+
 pub(crate) fn endpoint_is_enabled(regs: crate::pac::usb::Usbd, ep: usize, dir: Direction) -> bool {
     match (ep, dir) {
         (4, Direction::In) => regs.uep4_1_mod().read().tx_en(0),
@@ -109,6 +161,12 @@ pub(crate) fn endpoint_is_enabled(regs: crate::pac::usb::Usbd, ep: usize, dir: D
     }
 }
 
+/// Whether the transfer flag is for a SETUP. CH32L103RM 20.2.1.6: a SETUP sets SETUP_ACT and leaves
+/// MASK_UIS_TOKEN and MASK_UIS_ENDP at the previous transaction's.
+pub(crate) fn is_setup(status: crate::pac::usb::regs::UsbIntSt) -> bool {
+    status.setup_ack() || status.mask_token() == UsbToken::SETUP
+}
+
 pub struct InterruptHandler<T: Instance> {
     _phantom: PhantomData<T>,
 }
@@ -127,6 +185,8 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
 
             if int_fg.bus_rst() || int_fg.suspend() {
                 BUS_WAKER.wake();
+                // they also end a control transfer in progress
+                EP_WAKERS[0].wake();
             }
 
             if int_fg.transfer() {
@@ -134,6 +194,9 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
 
                 let token = status.mask_token();
                 match token {
+                    _ if is_setup(status) => {
+                        EP_WAKERS[0].wake();
+                    }
                     UsbToken::IN | UsbToken::OUT => {
                         let ep = status.mask_uis_endp();
 
@@ -202,9 +265,13 @@ where
         ep_type: EndpointType,
         ep_addr: Option<EndpointAddress>,
         max_packet_size: u16,
-        interval_ms: u8,
+        interval: EndpointInterval,
         dir: Direction,
     ) -> Result<Endpoint<'d, T, D, SIZE>, embassy_usb_driver::EndpointAllocError> {
+        // Isochronous transfers need their own handshake and toggle handling, not implemented here.
+        if ep_type == EndpointType::Isochronous {
+            return Err(embassy_usb_driver::EndpointAllocError);
+        }
         let addr = match ep_addr {
             Some(addr) => {
                 if addr.direction() != dir {
@@ -234,13 +301,7 @@ where
         let data = self.allocator.alloc_endpoint(max_packet_size)?;
 
         Ok(Endpoint::new(
-            EndpointInfo {
-                addr,
-                ep_type,
-                max_packet_size,
-                interval_ms,
-                max_burst: 0,
-            },
+            EndpointInfo::new(addr, ep_type, max_packet_size, interval),
             data,
         ))
     }
@@ -251,8 +312,11 @@ impl<'d, T: Instance, const NR_EP: usize, const SIZE: usize> embassy_usb_driver:
 {
     type EndpointOut = Endpoint<'d, T, Out, SIZE>;
     type EndpointIn = Endpoint<'d, T, In, SIZE>;
-    type ControlPipe = ControlPipe<'d, T, SIZE>;
-    type Bus = Bus<'d, T>;
+    type Bus = Bus<'d, T, SIZE>;
+
+    fn max_speed(&self) -> embassy_usb_driver::Speed {
+        embassy_usb_driver::Speed::Full
+    }
 
     fn alloc_endpoint_out(
         &mut self,
@@ -262,7 +326,7 @@ impl<'d, T: Instance, const NR_EP: usize, const SIZE: usize> embassy_usb_driver:
             config.ep_type,
             config.addr,
             config.max_packet_size,
-            config.interval_ms,
+            config.interval,
             Direction::Out,
         )
     }
@@ -275,12 +339,12 @@ impl<'d, T: Instance, const NR_EP: usize, const SIZE: usize> embassy_usb_driver:
             config.ep_type,
             config.addr,
             config.max_packet_size,
-            config.interval_ms,
+            config.interval,
             Direction::In,
         )
     }
 
-    fn start(mut self, control_max_packet_size: u16) -> (Self::Bus, Self::ControlPipe) {
+    fn start(mut self, control_max_packet_size: u16) -> Self::Bus {
         assert!(control_max_packet_size <= EP_MAX_PACKET_SIZE);
         let regs = T::regs();
 
@@ -326,22 +390,21 @@ impl<'d, T: Instance, const NR_EP: usize, const SIZE: usize> embassy_usb_driver:
             }
         });
 
-        (
-            Bus {
-                _phantom: PhantomData,
-                inited: false,
-            },
-            ControlPipe::new(ep0_buf),
-        )
+        Bus {
+            _phantom: PhantomData,
+            inited: false,
+            control: ControlPipe::new(ep0_buf),
+        }
     }
 }
 
-pub struct Bus<'d, T> {
+pub struct Bus<'d, T, const SIZE: usize> {
     _phantom: PhantomData<&'d T>,
     inited: bool,
+    control: ControlPipe<'d, T, SIZE>,
 }
 
-impl<'d, T: Instance> Bus<'d, T> {
+impl<'d, T: Instance, const SIZE: usize> Bus<'d, T, SIZE> {
     fn bus_reset(&mut self) {
         let regs = T::regs();
 
@@ -355,21 +418,20 @@ impl<'d, T: Instance> Bus<'d, T> {
         });
 
         for i in 1..=7 {
-            use embassy_usb_driver::Bus;
-
             regs.uep_ctrl(i).write(|v| {
                 v.set_mask_r_res(EpRxResponse::NAK);
                 v.set_mask_t_res(EpTxResponse::NAK);
             });
 
             // Hardware leaves endpoints enabled across reset; clear them.
-            self.endpoint_set_enabled(EndpointAddress::from_parts(i, Direction::In), false);
-            self.endpoint_set_enabled(EndpointAddress::from_parts(i, Direction::Out), false);
+            endpoint_set_enabled(regs, i, Direction::In, false);
+            endpoint_set_enabled(regs, i, Direction::Out, false);
+            EP_WAKERS[i].wake();
         }
     }
 }
 
-impl<'d, T> embassy_usb_driver::Bus for Bus<'d, T>
+impl<'d, T, const SIZE: usize> embassy_usb_driver::Bus for Bus<'d, T, SIZE>
 where
     T: Instance,
 {
@@ -405,6 +467,14 @@ where
                     regs.int_fg().write(|v| v.set_suspend(true));
 
                     if regs.mis_st().read().suspend() {
+                        if interrupt_flags.transfer() && is_setup(regs.int_st().read()) {
+                            // The host abandoned a SETUP received before the suspend.
+                            regs.uep_ctrl(0).write(|w| {
+                                w.set_mask_r_res(EpRxResponse::NAK);
+                                w.set_mask_t_res(EpTxResponse::NAK);
+                            });
+                            regs.int_fg().write(|v| v.set_transfer(true));
+                        }
                         Poll::Ready(Event::Suspend)
                     } else {
                         Poll::Ready(Event::Resume)
@@ -417,9 +487,10 @@ where
                         v.set_bus_rst(true);
                     });
 
-                    Poll::Ready(Event::Reset)
+                    Poll::Ready(Event::Reset(embassy_usb_driver::Speed::Full))
                 } else {
-                    Poll::Pending
+                    // A bus event goes first: it makes a SETUP received before it stale.
+                    self.control.poll_setup(ctx).map(Event::Setup)
                 }
             };
             unsafe { T::Interrupt::enable() };
@@ -428,7 +499,35 @@ where
         .await
     }
 
-    fn endpoint_set_enabled(&mut self, ep_addr: EndpointAddress, enabled: bool) {
+    fn control_max_packet_size(&self) -> usize {
+        self.control.max_packet_size()
+    }
+
+    async fn control_data_out(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
+        self.control.data_out_transfer(buf).await
+    }
+
+    async fn control_data_in(&mut self, data: &[u8], needs_zlp: bool) -> Result<(), EndpointDisabledError> {
+        self.control.data_in_transfer(data, needs_zlp).await
+    }
+
+    async fn control_accept(&mut self) {
+        self.control.accept().await;
+    }
+
+    async fn control_reject(&mut self) {
+        self.control.reject().await
+    }
+
+    async fn control_accept_set_address(&mut self, addr: u8) {
+        self.control.accept_set_address(addr).await
+    }
+
+    fn endpoint_is_enabled(&mut self, ep_addr: EndpointAddress) -> bool {
+        endpoint_is_enabled(T::regs(), ep_addr.index(), ep_addr.direction())
+    }
+
+    async fn endpoint_set_enabled(&mut self, ep_addr: EndpointAddress, enabled: bool) {
         #[cfg(feature = "defmt")]
         trace!(
             "[USBFS] Endpoint: {}, {}: Set enable={}",
@@ -437,16 +536,31 @@ where
             enabled
         );
 
-        endpoint_set_enabled(T::regs(), ep_addr.index(), ep_addr.direction(), enabled);
-        EP_WAKERS[ep_addr.index() as usize].wake();
+        let regs = T::regs();
+        let ep = ep_addr.index();
+        if enabled && ep != 0 && ep < MAX_NR_EP {
+            // A configured endpoint starts at DATA0.
+            regs.uep_ctrl(ep).modify(|v| match ep_addr.direction() {
+                Direction::In => {
+                    v.set_t_tog(false);
+                    v.set_mask_t_res(EpTxResponse::NAK);
+                }
+                Direction::Out => {
+                    v.set_mask_r_tog(false);
+                    v.set_mask_r_res(EpRxResponse::NAK);
+                }
+            });
+        }
+        endpoint_set_enabled(regs, ep, ep_addr.direction(), enabled);
+        EP_WAKERS[ep].wake();
     }
 
-    fn endpoint_set_stalled(&mut self, _ep_addr: EndpointAddress, _stalled: bool) {
-        todo!()
+    async fn endpoint_set_stalled(&mut self, ep_addr: EndpointAddress, stalled: bool) {
+        endpoint_set_stalled(T::regs(), ep_addr, stalled);
     }
 
-    fn endpoint_is_stalled(&mut self, _ep_addr: EndpointAddress) -> bool {
-        todo!()
+    fn endpoint_is_stalled(&mut self, ep_addr: EndpointAddress) -> bool {
+        endpoint_is_stalled(T::regs(), ep_addr)
     }
 
     async fn remote_wakeup(&mut self) -> Result<(), embassy_usb_driver::Unsupported> {

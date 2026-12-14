@@ -1,7 +1,7 @@
 //! USBHS interrupt endpoint echo (vendor class).
 //!
 //! One interface with an interrupt OUT endpoint (0x01) and an interrupt IN endpoint
-//! (0x81), 64-byte packets, interval 1. The task reads one OUT packet and writes it back
+//! (0x81), 64-byte packets, one per microframe. The task reads one OUT packet and writes it back
 //! to the IN endpoint. A host tool can send 64-byte, short and zero-length packets and
 //! compare the echo, which exercises the interrupt transfer path (arm/ready, NAK flow
 //! control, toggle handling) without a class driver.
@@ -18,7 +18,7 @@ use ch32_hal::{self as hal, bind_interrupts, peripherals, Config};
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
 use embassy_usb::driver::{Direction, EndpointAddress, EndpointError, EndpointIn, EndpointOut};
-use embassy_usb::Builder;
+use embassy_usb::{Builder, EndpointInterval};
 use panic_halt as _;
 
 bind_interrupts!(struct Irq {
@@ -71,15 +71,15 @@ async fn main(_spawner: Spawner) {
         let mut func = builder.function(0xff, 0x00, 0x00);
         let mut iface = func.interface();
         let mut alt = iface.alt_setting(0xff, 0x00, 0x00, None);
-        let ep_out = alt.endpoint_interrupt_out(
+        let ep_out = alt.endpoint_interrupt_out_interval(
             Some(EndpointAddress::from_parts(1, Direction::Out)),
             EP_SIZE,
-            1,
+            EndpointInterval::from_microframes(1),
         );
-        let ep_in = alt.endpoint_interrupt_in(
+        let ep_in = alt.endpoint_interrupt_in_interval(
             Some(EndpointAddress::from_parts(1, Direction::In)),
             EP_SIZE,
-            1,
+            EndpointInterval::from_microframes(1),
         );
         (ep_out, ep_in)
     };
@@ -93,9 +93,9 @@ async fn echo<O: EndpointOut, I: EndpointIn>(mut out: O, mut in_: I) {
     let mut buf = [0u8; EP_SIZE as usize];
     loop {
         out.wait_enabled().await;
-        match out.read(&mut buf).await {
+        match out.read_transfer(&mut buf).await {
             Ok(n) => {
-                let _ = in_.write(&buf[..n]).await;
+                let _ = in_.write_transfer(&buf[..n], false).await;
             }
             // disabled by a bus reset or a configuration change: wait for the host
             Err(EndpointError::Disabled) => {}

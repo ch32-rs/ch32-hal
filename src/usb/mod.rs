@@ -1,6 +1,12 @@
 use embassy_usb_driver::EndpointAllocError;
 
 #[allow(dead_code)]
+pub(crate) fn in_packets(buffer: &[u8], max_packet_size: usize, needs_zlp: bool) -> impl Iterator<Item = &[u8]> {
+    let zlp = buffer.is_empty() || (needs_zlp && buffer.len() % max_packet_size == 0);
+    buffer.chunks(max_packet_size).chain(zlp.then_some(&[][..]))
+}
+
+#[allow(dead_code)]
 pub(crate) struct EndpointBufferAllocator<'d, const NR_EP: usize, const SIZE: usize> {
     /// The buffers not handed out yet. Each allocation splits one off, so the endpoints get
     /// disjoint `&mut` borrows.
