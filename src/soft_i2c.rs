@@ -387,7 +387,7 @@ fn half_period_loops(frequency: u32) -> u32 {
 /// Busy-wait for `iterations` two-instruction loops.
 #[inline(always)]
 fn delay_loops(iterations: u32) {
-    let mut count = iterations.max(1);
+    let count = iterations.max(1);
     unsafe {
         asm!(
             "2:",

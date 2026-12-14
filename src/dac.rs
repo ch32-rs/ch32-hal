@@ -245,7 +245,6 @@ macro_rules! impl_dma_methods {
             /// flag can be set. This configures a circular DMA transfer that continually outputs
             /// `data`. Note that for performance reasons in circular mode the transfer-complete
             /// interrupt is disabled.
-            #[cfg(not(gpdma))]
             pub async fn write(&mut self, data: ValueArray<'_>, circular: bool) {
                 self.try_write(data, circular)
                     .await
@@ -259,7 +258,6 @@ macro_rules! impl_dma_methods {
             /// Completion means all samples reached the holding register; the last
             /// sample may need another trigger to reach the output. The channel
             /// stays enabled on completion, with its DMA request disabled.
-            #[cfg(not(gpdma))]
             pub async fn try_write(&mut self, data: ValueArray<'_>, circular: bool) -> Result<(), Error> {
                 let length = match &data {
                     ValueArray::Bit8(buffer) => buffer.len(),
@@ -391,8 +389,6 @@ impl<'d, T: Instance, DMACh1: PeripheralType, DMACh2: PeripheralType> Dac<'d, T,
             pin: pin_ch1.into(),
             dma: dma_ch1,
         };
-        #[cfg(any(dac_v5, dac_v6, dac_v7))]
-        ch1.set_hfsel();
         ch1.enable();
 
         let mut ch2 = DacCh2 {
@@ -400,8 +396,6 @@ impl<'d, T: Instance, DMACh1: PeripheralType, DMACh2: PeripheralType> Dac<'d, T,
             pin: pin_ch2.into(),
             dma: dma_ch2,
         };
-        #[cfg(any(dac_v5, dac_v6, dac_v7))]
-        ch2.set_hfsel();
         ch2.enable();
 
         Self { ch1, ch2 }

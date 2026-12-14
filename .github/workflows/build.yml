@@ -64,6 +64,8 @@ jobs:
           - chip: ch643
             target: riscv32imc-unknown-none-elf
     runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -Dwarnings
     steps:
       - uses: actions/checkout@v4
       - name: Setup Rust
@@ -103,7 +105,6 @@ jobs:
         include:
           # Two cores in one chip, built through that directory's own xtask.
           - example: ch32h417
-            cmd: cargo xtask build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -120,4 +121,13 @@ jobs:
           cd ../ch32-data/build/
           git clone https://github.com/ch32-rs/ch32-metapac.git
       - name: Build
-        run: cd examples/${{ matrix.example }} && ${{ matrix.cmd || 'cargo build --release' }}
+        working-directory: examples/${{ matrix.example }}
+        # `--config` adds -Dwarnings to an example's own rustflags, which
+        # RUSTFLAGS would replace. The CH32H417 xtask passes RUSTFLAGS on to
+        # the core builds, which set none.
+        run: |
+          if [ "${{ matrix.example }}" = ch32h417 ]; then
+            RUSTFLAGS=-Dwarnings cargo xtask build
+          else
+            cargo build --release --config "target.'cfg(all())'.rustflags = ['-Dwarnings']"
+          fi
