@@ -30,18 +30,19 @@ impl Delay {
         SYSTICK.ctlr().modify(|w| w.set_ste(true));
     }
 
-    pub fn delay_us(&mut self, ns: u32) {
-        let i = ns * unsafe { P_US };
+    pub fn delay_us(&mut self, us: u32) {
+        // The counter is 64-bit: a 32-bit tick count would overflow on long waits.
+        let i = u64::from(us) * u64::from(unsafe { P_US });
 
-        let target = SYSTICK.cnt().read().wrapping_add(i as u64);
+        let target = SYSTICK.cnt().read().wrapping_add(i);
 
         while SYSTICK.cnt().read() < target {}
     }
 
     pub fn delay_ms(&mut self, ms: u32) {
-        let i = ms * unsafe { P_MS };
+        let i = u64::from(ms) * u64::from(unsafe { P_MS });
 
-        let target = SYSTICK.cnt().read().wrapping_add(i as u64);
+        let target = SYSTICK.cnt().read().wrapping_add(i);
 
         while SYSTICK.cnt().read() < target {}
     }
