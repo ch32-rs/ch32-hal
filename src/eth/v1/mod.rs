@@ -154,18 +154,29 @@ pub struct Ethernet<'d, T: Instance, const TX: usize, const RX: usize, P: Phy> {
 impl<'d, T: Instance, const TX: usize, const RX: usize> Ethernet<'d, T, TX, RX, InternalPhy> {
     /// Initialize Ethernet using the built-in 10M PHY at its fixed SMI address.
     /// No external MII/RMII pins are needed. The PHY is clocked from the HSE
-    /// through PLL3.
+    /// through PLL3, at 60 MHz. Without `rcc::Config::pllx`, the driver sets
+    /// PREDIV2 /2 and PLL3 x15, 60 MHz from an 8 MHz HSE. With it, the RCC
+    /// owns PLL3: `pllx.prediv2` and `pllx.pll3` must give 60 MHz.
     ///
     /// # Errors
     ///
     /// Returns an error if PLL3 does not lock, or if DMA reset or a PHY
     /// management transaction times out.
+    ///
+    /// # Panics
+    ///
+    /// Panics, before writing any register, if `rcc::Config::pllx` was set
+    /// without PLL3 at 60 MHz.
     pub fn new_internal(
         peri: Peri<'d, T>,
         irqs: impl crate::interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
         queue: &'d mut PacketQueue<TX, RX>,
         mac_addr: [u8; 6],
     ) -> Result<Self, InitError> {
+        assert!(
+            crate::rcc::phy_pll3() != crate::rcc::PhyPll3::Missing,
+            "Ethernet: the built-in PHY needs PLL3 at 60 MHz: set rcc::Config::pllx.prediv2 and pllx.pll3 for it"
+        );
         Self::new_inner(
             peri,
             irqs,
@@ -276,15 +287,18 @@ impl<'d, T: Instance, const TX: usize, const RX: usize, P: Phy> Ethernet<'d, T, 
 
         // 2. Interface-specific setup
         if phy_interface == PhyInterface::Internal10M {
-            // Configure PLL3 to 60MHz for the 10M PHY clock.
-            // HSE=8MHz → PREDIV2=/2 → 4MHz → PLL3*15 → 60MHz.
-            // This clock is required for the built-in 10M PHY to operate.
-            pac::RCC.ctlr().modify(|w| w.set_pll3on(false));
-            pac::RCC.cfgr2().modify(|w| {
-                w.set_prediv2(pac::rcc::vals::Prediv::DIV2);
-                w.set_pll3mul(pac::rcc::vals::PllxMul::MUL15);
-            });
-            pac::RCC.ctlr().modify(|w| w.set_pll3on(true));
+            // With `rcc::Config::pllx`, the RCC has set PLL3 to 60 MHz (`new_internal` checked it).
+            if crate::rcc::phy_pll3() == crate::rcc::PhyPll3::Driver {
+                // Configure PLL3 to 60MHz for the 10M PHY clock.
+                // HSE=8MHz → PREDIV2=/2 → 4MHz → PLL3*15 → 60MHz.
+                // This clock is required for the built-in 10M PHY to operate.
+                pac::RCC.ctlr().modify(|w| w.set_pll3on(false));
+                pac::RCC.cfgr2().modify(|w| {
+                    w.set_prediv2(pac::rcc::vals::Prediv::DIV2);
+                    w.set_pll3mul(pac::rcc::vals::PllxMul::MUL15);
+                });
+                pac::RCC.ctlr().modify(|w| w.set_pll3on(true));
+            }
             // PLL3 runs from the HSE: it never locks if the HSE is not running.
             if !(0..PLL3_POLL_LIMIT).any(|_| pac::RCC.ctlr().read().pll3rdy()) {
                 return Err(InitError::Pll3Timeout);
