@@ -1010,10 +1010,12 @@ impl<'a, W: Word> Drop for ReadableRingBuffer<'a, W> {
 /// Laps are counted by the channel's transfer-complete interrupt, which has to run once for every
 /// lap: use the buffer from code that interrupt can preempt, do not hold it off (critical section,
 /// higher-priority interrupt) across the end of a lap and the next write, and make the buffer long
-/// enough that a lap lasts longer than that interrupt takes to run. Otherwise a lap can go
-/// uncounted and a write can succeed after the DMA has played old data in its place. The count
-/// wraps too: fewer than `usize::MAX` laps must end between two writes (an empty one is enough).
-/// That interrupt's handler comes with the `rt` feature.
+/// enough that a lap lasts longer than that interrupt takes to run, and longer than a write's look
+/// at the DMA (a few register reads in a critical section): a buffer of one or two words on a fast
+/// peripheral may not be. Otherwise a lap can go uncounted and a write can succeed after the DMA
+/// has played old data in its place. The count wraps too: fewer than `usize::MAX` laps must end
+/// between two writes (an empty one is enough). That interrupt's handler comes with the `rt`
+/// feature.
 pub struct WritableRingBuffer<'a, W: Word> {
     channel: Peri<'a, AnyChannel>,
     ringbuf: WritableDmaRingBuffer<'a, W>,
@@ -1130,7 +1132,8 @@ impl<'a, W: Word> WritableRingBuffer<'a, W> {
     /// in time, it plays on into the rest of the buffer and the next write fails). An empty `buf`
     /// changes nothing; one longer than the buffer is cut to its length. Returns the number of
     /// elements written and the free space left. Fails once the transfer has started, until
-    /// [`reset`](Self::reset).
+    /// [`reset`](Self::reset) or a [`clear`](Self::clear) of the stopped buffer (`clear` starts a
+    /// running one again at once).
     #[allow(dead_code)]
     pub fn write_immediate(&mut self, buf: &[W]) -> Result<(usize, usize), OverrunError> {
         self.ringbuf.write_immediate(buf)

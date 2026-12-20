@@ -394,7 +394,8 @@ impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
     }
 
     /// Record that the DMA is started: its position moves from now on, so
-    /// [`write_immediate`](Self::write_immediate) is refused until the next [`clear`](Self::clear).
+    /// [`write_immediate`](Self::write_immediate) is refused until the next [`clear`](Self::clear)
+    /// (the wrapper's `reset`, which its `clear` also runs).
     pub fn set_started(&mut self) {
         self.ready = false;
         self.stopped = false;
@@ -547,7 +548,9 @@ impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
         // The interrupt cannot run in this critical section: the lap count is taken once (taking it
         // clears it) and no lap is added to it meanwhile. A lap that ends while NDTR is read sets
         // the transfer-complete flag between its two reads; NDTR may then be from before the
-        // reload, and is read again (the flag stays set, its interrupt held off).
+        // reload, and is read again (the flag stays set, its interrupt held off). A second lap
+        // ending in here is outside the contract (`WritableRingBuffer`: a lap lasts longer than
+        // this look).
         let (laps, remaining, lap_ended) = critical_section::with(|_| {
             let laps = dma.reset_complete_count();
             let before = dma.complete_pending();
