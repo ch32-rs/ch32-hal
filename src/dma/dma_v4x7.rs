@@ -161,6 +161,11 @@ impl AnyChannel {
         self.info().clear_flags(2);
     }
 
+    /// Clear the half-transfer flag.
+    pub(super) fn clear_half(&self) {
+        self.info().clear_flags(4);
+    }
+
     /// Clear only EN: the configuration stays, so `start` resumes the channel.
     pub(super) fn request_pause(&self) {
         self.info().regs().cfgr().modify(|register| register.set_en(false));

@@ -483,6 +483,17 @@ impl AnyChannel {
         }
     }
 
+    /// Clear the half-transfer flag.
+    fn clear_half(&self) {
+        let info = self.info();
+        match info.dma {
+            #[cfg(not(ch32h4))]
+            DmaInfo::Dma(r) => r.ifcr().write(|w| w.set_htif(info.num, true)),
+            #[cfg(ch32h4)]
+            DmaInfo::Dma(r) => r.intfcr().write(|w| w.set_chtif(info.num, true)),
+        }
+    }
+
     fn request_stop(&self) {
         let info = self.info();
         match self.info().dma {
@@ -1120,6 +1131,9 @@ impl<'a, W: Word> WritableRingBuffer<'a, W> {
         while self.channel.is_running() {}
         fence(Ordering::SeqCst);
         self.channel.set_count(self.ringbuf.cap() as u16);
+        // A half lap that ended before goes with the old data too: otherwise its interrupt could wake
+        // the writer once more after the start.
+        self.channel.clear_half();
         self.ringbuf.clear(&mut DmaCtrlImpl(self.channel.reborrow()));
     }
 
