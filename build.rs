@@ -86,14 +86,15 @@ fn main() {
 
     // Add peripheral cfg flags on the fly
     //
-    // `i2s_spi2`/`i2s_spi3`: the v3 SPI blocks that also work as I2S, told by their I2S
+    // `i2s` and `i2s_spi2`/`i2s_spi3`: the v3 SPI blocks that also work as I2S, told by their I2S
     // word-select (WS) pin. The CH32V4x7 SPI is another register block (`spi_v4x7`).
-    println!("cargo:rustc-check-cfg=cfg(i2s_spi2, i2s_spi3)");
+    println!("cargo:rustc-check-cfg=cfg(i2s, i2s_spi2, i2s_spi3)");
     for p in METADATA.peripherals {
         if let Some(r) = &p.registers {
             println!("cargo:rustc-cfg={}", r.kind);
             println!("cargo:rustc-cfg={}_{}", r.kind, r.version);
             if r.kind == "spi" && r.version == "v3" && p.pins.iter().any(|pin| pin.signal == "WS") {
+                println!("cargo:rustc-cfg=i2s");
                 println!("cargo:rustc-cfg=i2s_{}", p.name.to_ascii_lowercase());
             }
         }
@@ -496,6 +497,12 @@ fn main() {
         (("spi", "SCK"), quote!(crate::spi::SckPin)),
         (("spi", "MOSI"), quote!(crate::spi::MosiPin)),
         (("spi", "NSS"), quote!(crate::spi::CsPin)),
+        // I2S signals of the SPI blocks that work as I2S; the loop below keeps them for those blocks
+        // only (the `i2s` cfg above).
+        (("spi", "WS"), quote!(crate::i2s::WsPin)),
+        (("spi", "CK"), quote!(crate::i2s::CkPin)),
+        (("spi", "SD"), quote!(crate::i2s::SdPin)),
+        (("spi", "MCK"), quote!(crate::i2s::MckPin)),
         (("can", "TX"), quote!(crate::can::TxPin)),
         (("can", "RX"), quote!(crate::can::RxPin)),
         // H4's `usbhs_h4` block keeps the V4x7 layout and reuses that driver.
@@ -568,6 +575,13 @@ fn main() {
             for pin in p.pins {
                 let key = (regs.kind, pin.signal);
 
+                // I2S pins only on a block that works as I2S: a v3 SPI with a WS pin.
+                if regs.kind == "spi"
+                    && matches!(pin.signal, "WS" | "CK" | "SD" | "MCK")
+                    && !(regs.version == "v3" && p.pins.iter().any(|pin| pin.signal == "WS"))
+                {
+                    continue;
+                }
                 if let Some(tr) = pin_signals.get(&key) {
                     let peri = format_ident!("{}", p.name);
                     let pin_name = format_ident!("{}", pin.pin);
