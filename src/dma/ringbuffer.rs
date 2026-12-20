@@ -156,6 +156,8 @@ pub struct ReadableDmaRingBuffer<'a, W: Word> {
     pub(crate) dma_buf: &'a mut [W],
     write_index: DmaIndex,
     read_index: DmaIndex,
+    /// Words are read by whole multiples of this (a frame of the peripheral); 1 by default.
+    align: usize,
 }
 
 impl<'a, W: Word> ReadableDmaRingBuffer<'a, W> {
@@ -165,7 +167,32 @@ impl<'a, W: Word> ReadableDmaRingBuffer<'a, W> {
             dma_buf,
             write_index: Default::default(),
             read_index: Default::default(),
+            align: 1,
         }
+    }
+
+    /// Read only whole groups of `words` (a peripheral's frame): each read takes the largest
+    /// multiple of `words` available that fits. Kept across `reset`, which restarts the reader at a
+    /// group boundary; `clear` while the DMA runs leaves the reader where the DMA is, possibly
+    /// inside a group, so a reader with groups restarts with `reset`.
+    ///
+    /// Panics if `words` is 0, if the buffer is shorter than two groups or not a multiple of
+    /// `words`, or if the reader is not at a group boundary.
+    #[allow(dead_code)]
+    pub(crate) fn set_alignment(&mut self, words: usize) {
+        let cap = self.cap();
+        assert!(words > 0, "ring buffer alignment of 0 words");
+        assert!(
+            cap >= 2 * words,
+            "ring buffer shorter than two groups of {} words",
+            words
+        );
+        assert!(cap % words == 0, "ring buffer length not a multiple of {} words", words);
+        assert!(
+            self.read_index.pos % words == 0,
+            "ring buffer reader between two groups"
+        );
+        self.align = words;
     }
 
     /// Reset the ring buffer to its initial state: empty, from the DMA's current position.
@@ -251,6 +278,12 @@ impl<'a, W: Word> ReadableDmaRingBuffer<'a, W> {
     pub async fn read_exact(&mut self, dma: &mut impl DmaCtrl, buffer: &mut [W]) -> Result<usize, OverrunError> {
         let mut read_data = 0;
         let buffer_len = buffer.len();
+        assert!(
+            buffer_len % self.align == 0,
+            "read_exact of {} words, not a multiple of {}",
+            buffer_len,
+            self.align
+        );
 
         poll_fn(|cx| {
             dma.set_waker(cx.waker());
@@ -275,10 +308,13 @@ impl<'a, W: Word> ReadableDmaRingBuffer<'a, W> {
         fence(Ordering::Acquire);
 
         let available = self.sync_len(dma)?;
+        // Whole groups only: the reader stays at a group boundary.
         let readable = available.min(buf.len());
+        let readable = readable - readable % self.align;
         if readable == 0 {
             return Ok((0, available));
         }
+        debug_assert!(self.read_index.pos % self.align == 0);
 
         let read_start = self.read_index;
         self.copy_from(read_start.pos, &mut buf[..readable]);
@@ -358,6 +394,8 @@ pub struct WritableDmaRingBuffer<'a, W: Word> {
     ready: bool,
     /// Started, then stopped: cleared by `clear`.
     stopped: bool,
+    /// Words are written by whole multiples of this (a peripheral's frame); 1 by default.
+    align: usize,
 }
 
 impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
@@ -370,6 +408,7 @@ impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
             failed: false,
             ready: true,
             stopped: false,
+            align: 1,
         };
         ringbuf.write_index.advance(ringbuf.cap(), ringbuf.cap());
         ringbuf
@@ -419,6 +458,51 @@ impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
         !self.ready && !self.stopped
     }
 
+    /// Write only whole groups of `words` (a peripheral's frame): `write` takes the largest
+    /// multiple of `words` that fits and reports the free space in whole groups; `write_exact` and
+    /// `write_immediate` take a multiple of `words`. Kept across `clear` and `fill`.
+    ///
+    /// Panics if `words` is 0, if the buffer is shorter than two groups or not a multiple of
+    /// `words`, or if the writer is not at a group boundary.
+    #[allow(dead_code)]
+    pub(crate) fn set_alignment(&mut self, words: usize) {
+        let cap = self.cap();
+        assert!(words > 0, "ring buffer alignment of 0 words");
+        assert!(
+            cap >= 2 * words,
+            "ring buffer shorter than two groups of {} words",
+            words
+        );
+        assert!(cap % words == 0, "ring buffer length not a multiple of {} words", words);
+        assert!(
+            self.write_index.pos % words == 0,
+            "ring buffer writer between two groups"
+        );
+        self.align = words;
+    }
+
+    /// Set every word of a new or cleared buffer (not started since) to `value`: the DMA plays a
+    /// lap of it, and the first word `write` adds is word 0 of the next lap.
+    ///
+    /// Refused once started (a panic in debug builds): the DMA's position would no longer be known.
+    #[allow(dead_code)]
+    pub(crate) fn fill(&mut self, value: W) -> Result<(), OverrunError> {
+        debug_assert!(self.ready, "fill of a started ring buffer");
+        if !self.ready {
+            return Err(OverrunError);
+        }
+        let dst = self.dma_buf.as_mut_ptr();
+        for i in 0..self.cap() {
+            // SAFETY: `i < cap`. Volatile, because the DMA reads the buffer.
+            unsafe { core::ptr::write_volatile(dst.add(i), value) };
+        }
+        let cap = self.cap();
+        self.read_index.reset();
+        self.write_index.reset();
+        self.write_index.advance(cap, cap);
+        Ok(())
+    }
+
     /// The capacity of the ringbuffer
     pub const fn cap(&self) -> usize {
         self.dma_buf.len()
@@ -434,6 +518,12 @@ impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
         if !self.ready {
             return Err(OverrunError);
         }
+        assert!(
+            buf.len() % self.align == 0,
+            "write_immediate of {} words, not a multiple of {}",
+            buf.len(),
+            self.align
+        );
         let cap = self.cap();
         let len = buf.len().min(cap);
         if len > 0 {
@@ -461,6 +551,12 @@ impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
     /// nothing wakes it, except on the CH32V003 and CH32V203: their DMA stops while the core
     /// sleeps, so it polls again at once for as long as it waits.
     pub async fn write_exact(&mut self, dma: &mut impl DmaCtrl, buffer: &[W]) -> Result<usize, OverrunError> {
+        assert!(
+            buffer.len() % self.align == 0,
+            "write_exact of {} words, not a multiple of {}",
+            buffer.len(),
+            self.align
+        );
         if self.ready {
             let cap = self.cap();
             let free = cap - self.write_index.diff(cap, &self.read_index) as usize;
@@ -516,8 +612,12 @@ impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
         if self.failed || self.stopped {
             return Err(OverrunError);
         }
+        // Whole groups only: the free space is counted, and written, in whole groups.
+        let align = self.align;
         let free = self.sync_free(dma)?;
+        let free = free - free % align;
         let len = free.min(buf.len());
+        let len = len - len % align;
         if len == 0 {
             return Ok((0, free));
         }
@@ -538,7 +638,8 @@ impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
             return Err(OverrunError);
         }
         self.write_index.advance(self.cap(), len);
-        Ok((len, free - len))
+        let free = free - len;
+        Ok((len, free - free % align))
     }
 
     /// Look at the DMA and return the free space, what it has read in the lap before the writer's
