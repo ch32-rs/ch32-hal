@@ -209,7 +209,7 @@ pub mod families {
         //!     hse, sys: Sw,
         //!     pll_src: PllSource,     // HSI / HSE / [PLL2]
         //!     pll: Option<Pll { prediv, mul }>,
-        //!     pllx: Option<Pllx>,     // 多 PLL，多为 todo
+        //!     pllx: Option<Pllx>,     // PREDIV2、PLL2、PLL3、I2S 时钟源（d8c）
         //!     ahb_pre, apb1_pre, apb2_pre,
         //!     ls: LsConfig,
         //!     hspll_src, hspll,      // USBHS 相关
