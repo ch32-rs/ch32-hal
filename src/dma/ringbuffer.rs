@@ -1,7 +1,6 @@
 #![cfg_attr(gpdma, allow(unused))]
 
 use core::future::poll_fn;
-use core::ops::Range;
 use core::sync::atomic::{compiler_fence, fence, Ordering};
 use core::task::{Poll, Waker};
 
@@ -67,8 +66,15 @@ impl DmaIndex {
         // This is not acceptable since the approximated position will jump
         // ahead of the real DMA position.
         let laps_completed = dma.reset_complete_count();
-        let pos = cap - dma.get_remaining_transfers();
-        // It is also not acceptable for approximated position to go backward, so it
+        let remaining = dma.get_remaining_transfers();
+        self.sync_raw(cap, laps_completed, remaining);
+    }
+
+    /// Synchronise the index from a lap count taken from the interrupt and an NDTR value read
+    /// after it (see [`dma_sync`](Self::dma_sync) for why in that order).
+    fn sync_raw(&mut self, cap: usize, laps_completed: usize, remaining: usize) {
+        let pos = cap - remaining;
+        // It is not acceptable for approximated position to go backward, so it
         // must be modified such that it is at least not behind previous position.
         // This also happens when the DMA wrapped but the transfer complete interrupt
         // has not run yet. Compare against the previous position including the laps
@@ -129,8 +135,9 @@ impl DmaIndex {
     }
 
     /// Return how many words `self` is ahead of `rhs` in linear (unwrapped)
-    /// space. A negative result means `self` is behind `rhs`, which indicates
-    /// a driver bug or an out-of-band DMA reset.
+    /// space. A negative result means `self` is behind `rhs`: for the reader
+    /// (`self` the DMA's index), a driver bug or an out-of-band DMA reset; for
+    /// the writer (`self` the writer's index), the DMA has passed it.
     fn diff(&self, cap: usize, rhs: &DmaIndex) -> isize {
         self.total(cap) as isize - rhs.total(cap) as isize
     }
@@ -323,20 +330,92 @@ impl<'a, W: Word> ReadableDmaRingBuffer<'a, W> {
     }
 }
 
+/// A "write-only" ring buffer to be used together with the DMA controller which
+/// reads it in a circular way, "uncontrolled".
+///
+/// The DMA's position and the writer's are each counted in laps and words into the lap, as on the
+/// read side; the words between them wait for the DMA. The buffer's content when it is created or
+/// cleared counts as one lap written: started as is, the DMA plays it once, then what is written
+/// after it.
+///
+/// Once the DMA has reached the writer, it may play words that were not written for its lap, and
+/// those cannot be taken back: every write fails from then on, until the buffer is cleared. The same goes
+/// once the DMA's position is lost, seen behind where it was: two laps have then ended with their
+/// interrupt held off.
+///
+/// Writes also fail once the DMA is stopped, until the buffer is cleared: a channel enabled again
+/// starts from the start of the buffer, not where it stopped, so what was written for the rest of
+/// the lap would not come next.
 pub struct WritableDmaRingBuffer<'a, W: Word> {
     pub(crate) dma_buf: &'a mut [W],
-    end: usize,
+    /// What the DMA has read, as last seen.
+    read_index: DmaIndex,
+    /// What has been written.
+    write_index: DmaIndex,
+    /// The DMA has reached the writer; cleared by `clear`.
+    failed: bool,
+    /// New or cleared, and not started since: the DMA stands at word 0.
+    ready: bool,
+    /// Started, then stopped: cleared by `clear`.
+    stopped: bool,
 }
 
 impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
+    /// Construct a buffer whose content counts as one lap written, the DMA at word 0.
     pub fn new(dma_buf: &'a mut [W]) -> Self {
-        Self { dma_buf, end: 0 }
+        let mut ringbuf = Self {
+            dma_buf,
+            read_index: Default::default(),
+            write_index: Default::default(),
+            failed: false,
+            ready: true,
+            stopped: false,
+        };
+        ringbuf.write_index.advance(ringbuf.cap(), ringbuf.cap());
+        ringbuf
     }
 
-    /// Reset the ring buffer to its initial state
+    /// Reset the ring buffer to its initial state, for a channel stopped with its count reloaded to
+    /// the whole buffer: the content counts as one lap written, the DMA at word 0.
+    ///
+    /// A lap that ended before goes with the old data: its transfer-complete flag is cleared, or its
+    /// interrupt would count it as a lap of the new data.
     pub fn clear(&mut self, dma: &mut impl DmaCtrl) {
-        self.end = 0;
-        dma.reset_complete_count();
+        critical_section::with(|_| {
+            dma.clear_complete();
+            dma.reset_complete_count();
+        });
+        self.read_index.reset();
+        self.write_index.reset();
+        self.write_index.advance(self.cap(), self.cap());
+        self.failed = false;
+        self.ready = true;
+        self.stopped = false;
+    }
+
+    /// Record that the DMA is started: its position moves from now on, so
+    /// [`write_immediate`](Self::write_immediate) is refused until the next [`clear`](Self::clear).
+    pub fn set_started(&mut self) {
+        self.ready = false;
+        self.stopped = false;
+    }
+
+    /// Record that the DMA was stopped after being started: writes are refused until the next
+    /// [`clear`](Self::clear). Before the first start, nothing changes.
+    pub fn set_stopped(&mut self) {
+        if !self.ready {
+            self.stopped = true;
+        }
+    }
+
+    /// Whether the DMA was stopped after being started, and the buffer not cleared since.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Whether the DMA is started and not stopped since.
+    pub fn is_started(&self) -> bool {
+        !self.ready && !self.stopped
     }
 
     /// The capacity of the ringbuffer
@@ -344,24 +423,50 @@ impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
         self.dma_buf.len()
     }
 
-    /// The current position of the ringbuffer
-    fn pos(&self, dma: &mut impl DmaCtrl) -> usize {
-        self.cap() - dma.get_remaining_transfers()
-    }
-
-    /// Write elements directly to the buffer. This must be done before the DMA is started
-    /// or after the buffer has been cleared using `clear()`.
-    pub fn write_immediate(&mut self, buffer: &[W]) -> Result<(usize, usize), OverrunError> {
-        if self.end != 0 {
+    /// Write elements from the start of the buffer, before the DMA is started (after `new` or
+    /// `clear`). They are then all that waits for the DMA: the rest of the buffer keeps its content
+    /// but counts as free. An empty `buf` changes nothing; one longer than the buffer is cut to its
+    /// length.
+    ///
+    /// Returns the number of elements written and the free space left.
+    pub fn write_immediate(&mut self, buf: &[W]) -> Result<(usize, usize), OverrunError> {
+        if !self.ready {
             return Err(OverrunError);
         }
-        let written = self.copy_from(buffer, 0..self.cap());
-        self.end = written % self.cap();
-        Ok((written, self.cap() - written))
+        let cap = self.cap();
+        let len = buf.len().min(cap);
+        if len > 0 {
+            self.copy_to(0, &buf[..len]);
+            self.write_index.reset();
+            self.write_index.advance(cap, len);
+        }
+        // Not started: the DMA has read nothing, the free space is all but what waits.
+        Ok((len, cap - self.write_index.diff(cap, &self.read_index) as usize))
     }
 
     /// Write an exact number of elements to the ringbuffer.
+    ///
+    /// Returns the free space left after the last write.
+    ///
+    /// If the future is dropped before it completes, the elements already written stay in the
+    /// buffer and their number is lost; call [`write`](Self::write) in a loop to keep count.
+    ///
+    /// Before the DMA is started, nothing would free space: fails, writing nothing, if `buffer`
+    /// does not fit in the free space.
+    ///
+    /// Between writes it waits for the DMA's half-transfer and transfer-complete interrupts, then
+    /// looks again: a wake may find too little room, and it waits again. It writes twice at most per
+    /// poll and asks to be polled again if room is left. If the peripheral stops asking for data,
+    /// nothing wakes it, except on the CH32V003 and CH32V203: their DMA stops while the core
+    /// sleeps, so it polls again at once for as long as it waits.
     pub async fn write_exact(&mut self, dma: &mut impl DmaCtrl, buffer: &[W]) -> Result<usize, OverrunError> {
+        if self.ready {
+            let cap = self.cap();
+            let free = cap - self.write_index.diff(cap, &self.read_index) as usize;
+            if buffer.len() > free {
+                return Err(OverrunError);
+            }
+        }
         let mut written_data = 0;
         let buffer_len = buffer.len();
 
@@ -370,91 +475,125 @@ impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
 
             compiler_fence(Ordering::SeqCst);
 
-            match self.write(dma, &buffer[written_data..buffer_len]) {
-                Ok((len, remaining)) => {
-                    written_data += len;
-                    if written_data == buffer_len {
-                        Poll::Ready(Ok(remaining))
-                    } else {
-                        Poll::Pending
+            // Write again if there is room: the DMA may make some during a write, and the interrupts
+            // that wake this task may not come before it has made more. Twice at most, then poll
+            // again: a DMA that keeps making room must not keep the executor here.
+            for _ in 0..2 {
+                match self.write(dma, &buffer[written_data..buffer_len]) {
+                    Ok((len, remaining)) => {
+                        written_data += len;
+                        if written_data == buffer_len {
+                            return Poll::Ready(Ok(remaining));
+                        }
+                        if remaining == 0 {
+                            // As in `Transfer::poll`: on the CH32V003 and CH32V203 the DMA makes
+                            // no progress while the core sleeps, so poll again at once.
+                            #[cfg(any(ch32v003, ch32v203))]
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
                     }
+                    Err(e) => return Poll::Ready(Err(e)),
                 }
-                Err(e) => Poll::Ready(Err(e)),
             }
+            cx.waker().wake_by_ref();
+            Poll::Pending
         })
         .await
     }
 
-    /// Write elements from the ring buffer
-    /// Return a tuple of the length written and the capacity remaining to be written in the buffer
+    /// Write elements after those waiting for the DMA, as many as there is free space for.
+    ///
+    /// Returns the number of elements written and the free space left after them.
+    ///
+    /// Fails once the DMA has reached the writer, as it may then have played a word not written for
+    /// its lap, and from then on until [`clear`](Self::clear); the same once the DMA's position is
+    /// lost (see the type's documentation). When that is seen before the copy, nothing is copied;
+    /// when it is seen after the copy, the copied elements stay in the buffer and the DMA may play
+    /// them. Fails also while the DMA is stopped, copying nothing.
     pub fn write(&mut self, dma: &mut impl DmaCtrl, buf: &[W]) -> Result<(usize, usize), OverrunError> {
-        let start = self.pos(dma);
-        if start > self.end {
-            // The occupied portion in the ring buffer DOES wrap
-            let len = self.copy_from(buf, self.end..start);
+        if self.failed || self.stopped {
+            return Err(OverrunError);
+        }
+        let free = self.sync_free(dma)?;
+        let len = free.min(buf.len());
+        if len == 0 {
+            return Ok((0, free));
+        }
+        self.copy_to(self.write_index.pos, &buf[..len]);
 
-            compiler_fence(Ordering::SeqCst);
+        // The DMA may have reached the copied elements meanwhile and played the first one before
+        // it was written. The copy has to complete before the DMA position is read again; the
+        // write index has not moved yet, so the same check tells.
+        fence(Ordering::SeqCst);
+        let free = self.sync_free(dma)?;
+        self.write_index.advance(self.cap(), len);
+        // Cannot underflow: `sync_free` fails if the DMA seems to have gone back, so the free space
+        // has not shrunk since the look before the copy, which found room for `len`.
+        Ok((len, free - len))
+    }
 
-            // Confirm that the DMA is not inside data we could have written
-            let (pos, complete_count) = critical_section::with(|_| (self.pos(dma), dma.get_complete_count()));
-            if (pos >= self.end && pos < start) || (complete_count > 0 && pos >= start) || complete_count > 1 {
-                Err(OverrunError)
-            } else {
-                self.end = (self.end + len) % self.cap();
-
-                Ok((len, self.cap() - (start - self.end)))
+    /// Look at the DMA and return the free space, what it has read in the lap before the writer's
+    /// position. Fails, and stays failed, once the DMA has reached the writer.
+    fn sync_free(&mut self, dma: &mut impl DmaCtrl) -> Result<usize, OverrunError> {
+        let cap = self.cap();
+        // The interrupt cannot run in this critical section: the lap count is taken once (taking it
+        // clears it) and no lap is added to it meanwhile. A lap that ends while NDTR is read sets
+        // the transfer-complete flag between its two reads; NDTR may then be from before the
+        // reload, and is read again (the flag stays set, its interrupt held off).
+        let (laps, remaining, lap_ended) = critical_section::with(|_| {
+            let laps = dma.reset_complete_count();
+            let before = dma.complete_pending();
+            let mut remaining = dma.get_remaining_transfers();
+            let lap_ended = dma.complete_pending();
+            if lap_ended && !before {
+                remaining = dma.get_remaining_transfers();
             }
-        } else if start == self.end && dma.get_complete_count() == 0 {
-            Ok((0, 0))
-        } else if start <= self.end && self.end + buf.len() < self.cap() {
-            // The occupied portion in the ring buffer DOES NOT wrap
-            // and copying elements into the buffer WILL NOT cause it to
-
-            // Copy into the dma buffer
-            let len = self.copy_from(buf, self.end..self.cap());
-
-            compiler_fence(Ordering::SeqCst);
-
-            // Confirm that the DMA is not inside data we could have written
-            let pos = self.pos(dma);
-            if pos > self.end || pos < start || dma.get_complete_count() > 1 {
-                Err(OverrunError)
-            } else {
-                self.end = (self.end + len) % self.cap();
-
-                Ok((len, self.cap() - (self.end - start)))
+            (laps, remaining, lap_ended)
+        });
+        let last_pos = self.read_index.pos;
+        self.read_index.sync_raw(cap, laps, remaining);
+        // `sync_raw` takes a position behind the last one for one lap whose interrupt has not run
+        // yet. Still behind with no lap counted, two laps have ended uncounted, which the interrupt
+        // running once a lap rules out: where the DMA stands is unknown. With a lap counted, the
+        // position never goes back.
+        let went_back = laps == 0 && self.read_index.pos < last_pos;
+        DmaIndex::normalize(&mut self.read_index, &mut self.write_index);
+        // The DMA's position may stand up to a lap past its lap count (NDTR read as 0, or a lap
+        // whose interrupt has not run yet), and the writer up to a lap past that position: two laps
+        // on the write side. Further apart is a failure whatever the positions; checking it first
+        // keeps `complete_count * cap` in `diff` from overflowing after many laps without a write.
+        if !went_back && self.read_index.complete_count <= 1 && self.write_index.complete_count <= 2 {
+            // A lap ended with its flag still set while the position is within the lap: the DMA has
+            // wrapped without the count or NDTR showing it. It counts for this check only: its
+            // interrupt will count it, and the next look finds it. A position at `cap` or beyond
+            // already shows the end of the lap (NDTR read as 0, or a position gone back).
+            let mut dma_index = self.read_index;
+            if lap_ended && dma_index.pos < cap {
+                dma_index.complete_count += 1;
             }
-        } else {
-            // The occupied portion in the ring buffer DOES NOT wrap
-            // and copying elements into the buffer WILL cause it to
-
-            let tail = self.copy_from(buf, self.end..self.cap());
-            let head = self.copy_from(&buf[tail..], 0..start);
-
-            compiler_fence(Ordering::SeqCst);
-
-            // Confirm that the DMA is not inside data we could have written
-            let pos = self.pos(dma);
-            if pos > self.end || pos < start || dma.reset_complete_count() > 1 {
-                Err(OverrunError)
-            } else {
-                self.end = head;
-
-                Ok((tail + head, self.cap() - (start - self.end)))
+            // Reached, not only passed: the DMA reads a word before NDTR counts it, so the word at
+            // the writer's position may be gone already.
+            let waiting = self.write_index.diff(cap, &dma_index);
+            if waiting > 0 && waiting <= cap as isize {
+                return Ok(cap - waiting as usize);
             }
         }
+        self.failed = true;
+        Err(OverrunError)
     }
-    /// Copy into the dma buffer at `data_range` from `buf`
-    fn copy_from(&mut self, buf: &[W], data_range: Range<usize>) -> usize {
-        let dst = &mut self.dma_buf[data_range];
-        let length = dst.len().min(buf.len());
 
-        // Copy into dma buffer from read buffer.
+    /// Copy `buf` into the DMA buffer from position `start`, wrapping at the end of the buffer.
+    ///
+    /// Copies in at most two contiguous runs, so there is no modulo per word.
+    fn copy_to(&mut self, start: usize, buf: &[W]) {
+        let cap = self.cap();
+        assert!(start < cap && buf.len() <= cap);
+        let (head, tail) = buf.split_at(buf.len().min(cap - start));
+        let (front, back) = self.dma_buf.split_at_mut(start);
         // Volatile because the DMA controller may read this memory concurrently.
-        for (slot, &word) in dst.iter_mut().zip(buf) {
+        for (slot, &word) in back.iter_mut().zip(head).chain(front.iter_mut().zip(tail)) {
             unsafe { core::ptr::write_volatile(slot, word) };
         }
-
-        length
     }
 }
