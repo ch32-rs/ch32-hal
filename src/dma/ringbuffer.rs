@@ -527,9 +527,16 @@ impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
         // write index has not moved yet, so the same check tells.
         fence(Ordering::SeqCst);
         let free = self.sync_free(dma)?;
+        // No sequence of calls gets here with less room than the look before the copy found for
+        // `len`: the DMA's position never goes back (`sync_free` fails if it seems to), and a look
+        // that counts a pending lap for its check only (the lap it adds to `dma_index`) never finds
+        // room, as the DMA is then a lap past a position at or beyond the last look's, so at or past
+        // the writer. The check turns what would be an underflow into an error.
+        if free < len {
+            self.failed = true;
+            return Err(OverrunError);
+        }
         self.write_index.advance(self.cap(), len);
-        // Cannot underflow: `sync_free` fails if the DMA seems to have gone back, so the free space
-        // has not shrunk since the look before the copy, which found room for `len`.
         Ok((len, free - len))
     }
 
