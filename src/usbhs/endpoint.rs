@@ -79,7 +79,7 @@ impl<'d, T: Instance, D: Dir, const SIZE: usize> embassy_usb_driver::Endpoint fo
     }
 
     fn is_stalled(&self) -> Result<bool, Unsupported> {
-        Ok(is_endpoint_stalled::<T>(self.info.addr))
+        Ok(is_endpoint_stalled(self.info.addr))
     }
 }
 
@@ -116,13 +116,16 @@ impl<'d, T: Instance, const SIZE: usize> EndpointOut for Endpoint<'d, T, Out, SI
             .await;
         }
 
-        // arm: ACK until the interrupt has one packet, then NAK until the next read
+        // arm: ACK until the interrupt has one packet, then NAK until the next read. halted: the
+        // read waits for the clear
         critical_section::with(|_| {
             if !s.ready.load(Ordering::Acquire) {
                 s.armed.store(true, Ordering::Relaxed);
-                T::dregs()
-                    .ep_rx_ctrl(index)
-                    .modify(|v| v.set_mask_uep_r_res(EpRxResponse::ACK));
+                if !s.stalled.load(Ordering::Relaxed) {
+                    T::dregs()
+                        .ep_rx_ctrl(index)
+                        .modify(|v| v.set_mask_uep_r_res(EpRxResponse::ACK));
+                }
             }
         });
 
@@ -180,7 +183,10 @@ impl<'d, T: Instance, const SIZE: usize> EndpointIn for Endpoint<'d, T, In, SIZE
         critical_section::with(|_| {
             s.armed.store(true, Ordering::Relaxed);
             d.ep_t_len(index).write(|v| v.set_len(buf.len() as u16));
-            d.ep_tx_ctrl(index).modify(|v| v.set_mask_uep_t_res(EpTxResponse::ACK));
+            // halted: the packet goes out once the halt is cleared
+            if !s.stalled.load(Ordering::Relaxed) {
+                d.ep_tx_ctrl(index).modify(|v| v.set_mask_uep_t_res(EpTxResponse::ACK));
+            }
         });
 
         poll_fn(|ctx| {
