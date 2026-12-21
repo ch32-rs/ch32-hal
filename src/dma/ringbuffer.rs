@@ -394,7 +394,8 @@ impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
     }
 
     /// Record that the DMA is started: its position moves from now on, so
-    /// [`write_immediate`](Self::write_immediate) is refused until the next [`clear`](Self::clear).
+    /// [`write_immediate`](Self::write_immediate) is refused until the next [`clear`](Self::clear)
+    /// (the wrapper's `reset`, which its `clear` also runs).
     pub fn set_started(&mut self) {
         self.ready = false;
         self.stopped = false;
@@ -527,9 +528,16 @@ impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
         // write index has not moved yet, so the same check tells.
         fence(Ordering::SeqCst);
         let free = self.sync_free(dma)?;
+        // No sequence of calls gets here with less room than the look before the copy found for
+        // `len`: the DMA's position never goes back (`sync_free` fails if it seems to), and a look
+        // that counts a pending lap for its check only (the lap it adds to `dma_index`) never finds
+        // room, as the DMA is then a lap past a position at or beyond the last look's, so at or past
+        // the writer. The check turns what would be an underflow into an error.
+        if free < len {
+            self.failed = true;
+            return Err(OverrunError);
+        }
         self.write_index.advance(self.cap(), len);
-        // Cannot underflow: `sync_free` fails if the DMA seems to have gone back, so the free space
-        // has not shrunk since the look before the copy, which found room for `len`.
         Ok((len, free - len))
     }
 
@@ -540,7 +548,9 @@ impl<'a, W: Word> WritableDmaRingBuffer<'a, W> {
         // The interrupt cannot run in this critical section: the lap count is taken once (taking it
         // clears it) and no lap is added to it meanwhile. A lap that ends while NDTR is read sets
         // the transfer-complete flag between its two reads; NDTR may then be from before the
-        // reload, and is read again (the flag stays set, its interrupt held off).
+        // reload, and is read again (the flag stays set, its interrupt held off). A second lap
+        // ending in here is outside the contract (`WritableRingBuffer`: a lap lasts longer than
+        // this look).
         let (laps, remaining, lap_ended) = critical_section::with(|_| {
             let laps = dma.reset_complete_count();
             let before = dma.complete_pending();
