@@ -34,17 +34,29 @@ impl Delay {
         // The counter is 64-bit: a 32-bit tick count would overflow on long waits.
         let i = u64::from(us) * u64::from(unsafe { P_US });
 
-        let target = SYSTICK.cnt().read().wrapping_add(i);
+        let target = cnt().wrapping_add(i);
 
-        while SYSTICK.cnt().read() < target {}
+        while cnt() < target {}
     }
 
     pub fn delay_ms(&mut self, ms: u32) {
         let i = u64::from(ms) * u64::from(unsafe { P_MS });
 
-        let target = SYSTICK.cnt().read().wrapping_add(i);
+        let target = cnt().wrapping_add(i);
 
-        while SYSTICK.cnt().read() < target {}
+        while cnt() < target {}
+    }
+}
+
+/// Reads the 64-bit counter as two 32-bit words. The low word wraps every 2^32 ticks: if it wraps between the two
+/// loads, the pair is off by 2^32. Reading the high word again catches that, and the read is retried.
+fn cnt() -> u64 {
+    loop {
+        let high = SYSTICK.cnth().read();
+        let low = SYSTICK.cntl().read();
+        if SYSTICK.cnth().read() == high {
+            return (u64::from(high) << 32) | u64::from(low);
+        }
     }
 }
 
