@@ -468,19 +468,17 @@ pub(crate) unsafe fn init(config: Config) {
         // Disable PLL
         RCC.ctlr().modify(|w| w.set_pllon(false));
         if let Some(pll) = config.pll {
-            // The PLL output, and whether it is exact. On the PLL2 path it is computed exactly and
-            // rounded down once; the other sources compute it as before.
+            // The PLL output, computed exactly and rounded down once, and whether it is exact
             let (vco_freq, vco_exact) = match config.pll_src {
-                PllSource::HSI => (hsi.unwrap() / pll.prediv * pll.mul, true),
-                PllSource::HSE => (hse.unwrap() / pll.prediv * pll.mul, true),
+                PllSource::HSI => pll_rate(hsi.unwrap(), pll).exact_hertz(),
+                PllSource::HSE => pll_rate(hse.unwrap(), pll).exact_hertz(),
                 // `validate_pll2_source` checked that PLL2 is set and the PLL runs at most at 144 MHz
                 #[cfg(d8c)]
                 PllSource::PLL2 => pll2_rate(&config)
                     .unwrap()
                     .div(prediv_value(pll.prediv))
                     .mul_x2(pll_mul_x2(pll.mul))
-                    .split()
-                    .unwrap(),
+                    .exact_hertz(),
             };
 
             // Usb clock must be 48MHz
@@ -609,7 +607,7 @@ pub(crate) unsafe fn init(config: Config) {
     // 当 AHB 时钟来源的预分频系数大于 1 时，必须开启预取缓冲器
 
     FLASH.ctlr().modify(|w| {
-        // At most 72 MHz, exactly: a PLL fed by PLL2 may run a fraction of a hertz above `sys`
+        // At most 72 MHz, exactly: a PLL may run a fraction of a hertz above `sys`
         w.set_sckmode(sys.0 < 72_000_000 || (sys.0 == 72_000_000 && sys_exact));
         w.set_enhancemode(true);
     });
@@ -719,22 +717,21 @@ fn sysclk_hz(sw: Sysclk, hse: Option<Hertz>) -> Hertz {
             let input = match pll_src {
                 PllSource::HSI => {
                     if EXTEND.ctr().read().pll_hsi_pre() {
-                        HSI_FREQUENCY
+                        Rate::hz(HSI_FREQUENCY)
                     } else {
-                        HSI_FREQUENCY / 2u32
+                        Rate::hz(HSI_FREQUENCY).div(2)
                     }
                 }
                 PllSource::HSE => {
-                    let hse = hse.expect("RCC: HSE frequency required");
+                    let hse = Rate::hz(hse.expect("RCC: HSE frequency required"));
                     #[cfg(d8c)]
                     {
-                        let pre = RCC.cfgr2().read().prediv1();
-                        hse / pre
+                        hse.div(prediv_value(RCC.cfgr2().read().prediv1()))
                     }
                     #[cfg(any(d6, all(d8, not(ch32v2))))]
                     {
                         if cfgr.pllxtpre() {
-                            hse / 2u32
+                            hse.div(2)
                         } else {
                             hse
                         }
@@ -742,20 +739,20 @@ fn sysclk_hz(sw: Sysclk, hse: Option<Hertz>) -> Hertz {
                     #[cfg(all(ch32v2, d8))]
                     {
                         if cfgr.pllxtpre() {
-                            hse / 8u32
+                            hse.div(8)
                         } else {
-                            hse / 4u32
+                            hse.div(4)
                         }
                     }
                     #[cfg(d8w)]
                     {
                         // USBPRE = 0b11, set for a 240 MHz PLL, also feeds the PLL with HSE/2.
                         if cfgr.usbpre() == Usbpre::DIV5 {
-                            hse / 2u32
+                            hse.div(2)
                         } else if cfgr.pllxtpre() {
-                            hse / 8u32
+                            hse.div(8)
                         } else {
-                            hse / 4u32
+                            hse.div(4)
                         }
                     }
                 }
@@ -770,7 +767,8 @@ fn sysclk_hz(sw: Sysclk, hse: Option<Hertz>) -> Hertz {
                         .hertz();
                 }
             };
-            input * cfgr.pllmul()
+            // Exact, rounded down once: the PLL input x PLLMUL
+            input.mul_x2(pll_mul_x2(cfgr.pllmul())).hertz()
         }
         _ => HSI_FREQUENCY,
     }
@@ -797,11 +795,10 @@ fn calc_usbpre(pllclk: Hertz) -> Option<Usbpre> {
     }
 }
 
-/// A PLL clock kept exactly as `hz * mul / den` Hz: dividers only multiply into `den`, so the
-/// range checks, and on the PLL2 path USBPRE and the Flash mode, use the exact value. `mul` and
-/// `den` stay below 2048 (at most two dividers up to 16 and two multipliers up to x20, kept times
-/// two), and no 64-bit division is needed.
-#[cfg(d8c)]
+/// A PLL clock kept exactly as `hz * mul / den` Hz: dividers only multiply into `den`, so USBPRE,
+/// the Flash mode and the range checks use the exact value. `mul` and `den` stay below 2048 (at
+/// most two dividers up to 16 and two multipliers up to x20, kept times two), and no 64-bit
+/// division is needed.
 #[derive(Clone, Copy)]
 struct Rate {
     hz: u32,
@@ -809,7 +806,6 @@ struct Rate {
     den: u32,
 }
 
-#[cfg(d8c)]
 impl Rate {
     fn hz(freq: Hertz) -> Self {
         Self {
@@ -836,6 +832,7 @@ impl Rate {
     }
 
     /// Whether `min_hz <= self <= max_hz`, compared exactly.
+    #[cfg(d8c)]
     fn within(self, min_hz: u32, max_hz: u32) -> bool {
         let num = self.hz as u64 * self.mul as u64;
         min_hz as u64 * self.den as u64 <= num && num <= max_hz as u64 * self.den as u64
@@ -850,16 +847,20 @@ impl Rate {
         Some((Hertz(whole), rem % self.den == 0))
     }
 
-    /// Rounded down to whole hertz.
-    fn hertz(self) -> Hertz {
+    /// Rounded down to whole hertz, and whether that is exact.
+    fn exact_hertz(self) -> (Hertz, bool) {
         match self.split() {
-            Some((hz, _)) => hz,
+            Some(rounded) => rounded,
             None => panic!("RCC: a clock above u32::MAX Hz: check the HSE frequency"),
         }
     }
+
+    /// Rounded down to whole hertz.
+    fn hertz(self) -> Hertz {
+        self.exact_hertz().0
+    }
 }
 
-#[cfg(d8c)]
 fn prediv_value(prediv: PllPreDiv) -> u32 {
     prediv as u32 + 1
 }
@@ -876,13 +877,20 @@ fn pllx_rate(hse: Hertz, prediv2: PllPreDiv, mul: PllxMul) -> Rate {
         .mul_x2(PLLX_MUL_X2[mul as usize] as u32)
 }
 
+/// Main PLL output from the HSE or the HSI: `source / pll.prediv x pll.mul`.
+fn pll_rate(source: Hertz, pll: Pll) -> Rate {
+    Rate::hz(source)
+        .div(prediv_value(pll.prediv))
+        .mul_x2(pll_mul_x2(pll.mul))
+}
+
 /// Main PLL multiplier times two, so that x6.5 stays a whole number.
-#[cfg(d8c)]
 fn pll_mul_x2(mul: PllMul) -> u32 {
     match mul {
         PllMul::MUL15 => 30,
         PllMul::MUL16 => 32,
         PllMul::MUL18 => 36,
+        #[cfg(d8c)]
         PllMul::MUL6_5 => 13,
         // All the others are covered by this case
         _ => (mul as u32 + 2) * 2,
