@@ -61,9 +61,21 @@ async fn main(spawner: Spawner) -> ! {
     loop {
         Timer::after_millis(1000).await;
 
-        let t = hal::pac::SYSTICK.cnt().read();
+        let t = systick_cnt();
         let dt = t.wrapping_sub(tick);
         println!("systick: {}", dt);
         tick = t;
+    }
+}
+
+/// Reads SysTick's 64-bit counter as two 32-bit words. The low word wraps every 2^32 ticks: if it wraps between the
+/// two loads, the pair is off by 2^32. Reading the high word again catches that, and the read is retried.
+fn systick_cnt() -> u64 {
+    loop {
+        let high = hal::pac::SYSTICK.cnth().read();
+        let low = hal::pac::SYSTICK.cntl().read();
+        if hal::pac::SYSTICK.cnth().read() == high {
+            return (u64::from(high) << 32) | u64::from(low);
+        }
     }
 }
