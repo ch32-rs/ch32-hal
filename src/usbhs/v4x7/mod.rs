@@ -26,7 +26,8 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::waitqueue::AtomicWaker;
 use embassy_usb_driver::{
-    Direction, EndpointAddress, EndpointAllocError, EndpointInfo, EndpointType, Event, Unsupported,
+    Direction, EndpointAddress, EndpointAllocError, EndpointDisabledError, EndpointError, EndpointInfo,
+    EndpointInterval, EndpointType, Event, Unsupported,
 };
 
 use crate::gpio::AnyPin;
@@ -39,7 +40,7 @@ mod control;
 mod endpoint;
 mod regs;
 
-pub use control::ControlPipe;
+use control::ControlPipe;
 pub use embassy_usb_driver::Speed;
 pub use endpoint::Endpoint;
 use regs::Registers;
@@ -145,10 +146,16 @@ impl EndpointState {
     }
 }
 
-struct Inner {
+pub(super) struct Inner {
     endpoints: [EndpointState; SLOTS],
     powered: bool,
     suspended: bool,
+    /// A suspend ended the control transfer in progress. A resume leaves it set, the next SETUP
+    /// clears it.
+    control_suspended: bool,
+    /// The bus negotiated full speed at the last reset. Until the first reset, endpoints use the
+    /// size they were allocated with.
+    full_speed: bool,
     events: u8,
     setup: Option<[u8; 8]>,
 }
@@ -159,8 +166,20 @@ impl Inner {
             endpoints: [EndpointState::new(); SLOTS],
             powered: false,
             suspended: false,
+            control_suspended: false,
+            full_speed: false,
             events: 0,
             setup: None,
+        }
+    }
+
+    /// The max packet size an endpoint uses right now: `full_speed_max_packet_size` after a reset
+    /// that negotiated full speed, `max_packet_size` otherwise.
+    fn packet_size(&self, info: &EndpointInfo) -> u16 {
+        if self.full_speed {
+            info.full_speed_max_packet_size
+        } else {
+            info.max_packet_size
         }
     }
 }
@@ -185,7 +204,11 @@ fn slot(index: usize, incoming: bool) -> usize {
     index * 2 + incoming as usize
 }
 
-fn packet_size_valid(speed: Speed, kind: EndpointType, size: u16, interval: u8) -> bool {
+fn packet_size_valid(speed: Speed, kind: EndpointType, size: u16, interval: EndpointInterval) -> bool {
+    let interval = match speed {
+        Speed::High => interval.high_speed_b_interval(kind),
+        _ => interval.full_speed_b_interval(kind),
+    };
     match (speed, kind) {
         (Speed::Full, EndpointType::Bulk) => matches!(size, 8 | 16 | 32 | 64),
         (Speed::High, EndpointType::Bulk) => size == 512,
@@ -287,9 +310,16 @@ impl<'d, T: Instance> Driver<'d, T> {
         ep_type: EndpointType,
         requested: Option<EndpointAddress>,
         max_packet_size: u16,
-        interval_ms: u8,
+        full_speed_max_packet_size: u16,
+        interval: EndpointInterval,
     ) -> Result<Endpoint<'d, T, IN>, EndpointAllocError> {
-        if !packet_size_valid(self.config.speed, ep_type, max_packet_size, interval_ms) {
+        if !packet_size_valid(self.config.speed, ep_type, max_packet_size, interval) {
+            return Err(EndpointAllocError);
+        }
+        // The full-speed size must be valid at full speed; a full-speed-only device has none.
+        if self.config.speed == Speed::High
+            && !packet_size_valid(Speed::Full, ep_type, full_speed_max_packet_size, interval)
+        {
             return Err(EndpointAllocError);
         }
         let direction = if IN { Direction::In } else { Direction::Out };
@@ -305,24 +335,30 @@ impl<'d, T: Instance> Driver<'d, T> {
             })
             .ok_or(EndpointAllocError)?;
         let start = (self.used + 3) & !3;
-        let end = start
-            .checked_add(usize::from(max_packet_size))
-            .ok_or(EndpointAllocError)?;
+        // Packet memory is sized for the larger of the two speeds.
+        let buffer_size = if self.config.speed == Speed::High {
+            max_packet_size.max(full_speed_max_packet_size)
+        } else {
+            max_packet_size
+        };
+        let end = start.checked_add(usize::from(buffer_size)).ok_or(EndpointAllocError)?;
         if end > self.capacity {
             return Err(EndpointAllocError);
         }
-        let info = EndpointInfo {
-            addr: EndpointAddress::from_parts(index, direction),
+        let mut info = EndpointInfo::new(
+            EndpointAddress::from_parts(index, direction),
             ep_type,
             max_packet_size,
-            interval_ms,
-            max_burst: 0,
-        };
+            interval,
+        );
+        if self.config.speed == Speed::High {
+            info.full_speed_max_packet_size = full_speed_max_packet_size;
+        }
         self.endpoints[slot(index, IN)] = Some(EndpointConfig {
             info,
             buffer: Buffer {
                 address: self.memory + start,
-                size: max_packet_size,
+                size: buffer_size,
             },
         });
         self.used = end;
@@ -333,37 +369,51 @@ impl<'d, T: Instance> Driver<'d, T> {
 impl<'d, T: Instance> embassy_usb_driver::Driver<'d> for Driver<'d, T> {
     type EndpointOut = Endpoint<'d, T, false>;
     type EndpointIn = Endpoint<'d, T, true>;
-    type ControlPipe = ControlPipe<'d, T>;
     type Bus = Bus<'d, T>;
+
+    fn max_speed(&self) -> Speed {
+        self.config.speed
+    }
 
     fn alloc_endpoint_out(
         &mut self,
         config: &embassy_usb_driver::EndpointConfig,
     ) -> Result<Self::EndpointOut, EndpointAllocError> {
-        self.allocate(config.ep_type, config.addr, config.max_packet_size, config.interval_ms)
+        self.allocate(
+            config.ep_type,
+            config.addr,
+            config.max_packet_size,
+            config.full_speed_max_packet_size,
+            config.interval,
+        )
     }
 
     fn alloc_endpoint_in(
         &mut self,
         config: &embassy_usb_driver::EndpointConfig,
     ) -> Result<Self::EndpointIn, EndpointAllocError> {
-        self.allocate(config.ep_type, config.addr, config.max_packet_size, config.interval_ms)
+        self.allocate(
+            config.ep_type,
+            config.addr,
+            config.max_packet_size,
+            config.full_speed_max_packet_size,
+            config.interval,
+        )
     }
 
-    fn start(mut self, control_max_packet_size: u16) -> (Self::Bus, Self::ControlPipe) {
+    fn start(mut self, control_max_packet_size: u16) -> Self::Bus {
         assert!(
             matches!(control_max_packet_size, 8 | 16 | 32 | 64)
                 && (self.config.speed != Speed::High || control_max_packet_size == 64)
         );
         for incoming in [false, true] {
             self.endpoints[slot(0, incoming)] = Some(EndpointConfig {
-                info: EndpointInfo {
-                    addr: EndpointAddress::from_parts(0, if incoming { Direction::In } else { Direction::Out }),
-                    ep_type: EndpointType::Control,
-                    max_packet_size: control_max_packet_size,
-                    interval_ms: 0,
-                    max_burst: 0,
-                },
+                info: EndpointInfo::new(
+                    EndpointAddress::from_parts(0, if incoming { Direction::In } else { Direction::Out }),
+                    EndpointType::Control,
+                    control_max_packet_size,
+                    EndpointInterval::NONE,
+                ),
                 buffer: Buffer {
                     address: self.memory,
                     size: 64,
@@ -380,16 +430,15 @@ impl<'d, T: Instance> embassy_usb_driver::Driver<'d> for Driver<'d, T> {
             inner.events = POWER;
             inner.setup = None;
         });
-        (
-            Bus {
-                _peri: self.peri,
-                dp: self.dp,
-                dm: self.dm,
-                config: self.config,
-                _memory: PhantomData,
-            },
-            ControlPipe::new(control_max_packet_size),
-        )
+        Bus {
+            _peri: self.peri,
+            dp: self.dp,
+            dm: self.dm,
+            config: self.config,
+            control: ControlPipe::new(control_max_packet_size),
+            reset_frame: None,
+            _memory: PhantomData,
+        }
     }
 }
 
@@ -402,6 +451,9 @@ pub struct Bus<'d, T: Instance> {
     #[cfg_attr(usbhs_h4, allow(dead_code))]
     dm: Peri<'d, AnyPin>,
     config: Config,
+    control: ControlPipe<'d, T>,
+    /// The frame number when a bus reset was reported by the interrupt, until the next SOF.
+    reset_frame: Option<u16>,
     _memory: PhantomData<&'d mut [u8]>,
 }
 
@@ -433,7 +485,7 @@ impl<T: Instance> Bus<'_, T> {
                         if let Some(config) = inner.endpoints[slot(index, incoming)].config {
                             regs.dma(index, incoming).write_value(config.buffer.address as u32);
                             regs.max_length(index)
-                                .write_value(u32::from(config.info.max_packet_size));
+                                .write_value(u32::from(inner.packet_size(&config.info)));
                             if config.info.ep_type == EndpointType::Isochronous {
                                 regs.iso(incoming).modify(|value| *value |= 1 << index);
                             }
@@ -458,6 +510,7 @@ impl<T: Instance> Bus<'_, T> {
     }
 
     fn power_off(&mut self) {
+        self.reset_frame = None;
         critical_section::with(|_| {
             T::state().inner.lock(|inner| {
                 let mut inner = inner.borrow_mut();
@@ -492,6 +545,14 @@ impl<T: Instance> Drop for Bus<'_, T> {
     }
 }
 
+/// The outcome of checking the pending bus events in `Bus::poll`.
+enum BusState {
+    Event(Event),
+    /// A bus reset is pending until the next SOF.
+    WaitingForSof,
+    Idle,
+}
+
 impl<T: Instance> embassy_usb_driver::Bus for Bus<'_, T> {
     async fn enable(&mut self) {
         self.power_on();
@@ -504,30 +565,104 @@ impl<T: Instance> embassy_usb_driver::Bus for Bus<'_, T> {
     async fn poll(&mut self) -> Event {
         poll_fn(|context| {
             T::state().bus_waker.register(context.waker());
-            T::state().inner.lock(|inner| {
+            let state = T::state().inner.lock(|inner| {
                 let mut inner = inner.borrow_mut();
-                for (flag, event) in [
-                    (POWER, Event::PowerDetected),
-                    (RESET, Event::Reset),
-                    (SUSPEND, Event::Suspend),
-                    (RESUME, Event::Resume),
-                ] {
+                if inner.events & POWER != 0 {
+                    inner.events &= !POWER;
+                    return BusState::Event(Event::PowerDetected);
+                }
+                if inner.events & RESET != 0 {
+                    let speed = if self.config.speed == Speed::High {
+                        // The negotiated speed is known from the first SOF after the reset, which
+                        // raises no interrupt: wait for the frame number to change. A host that
+                        // stops signalling sends no SOF: the suspend ends the wait.
+                        let frame = T::REGS.usb_fram_no().read().0;
+                        match self.reset_frame {
+                            Some(start) if start != frame || inner.suspended => {}
+                            _ => {
+                                self.reset_frame.get_or_insert(frame);
+                                context.waker().wake_by_ref();
+                                return BusState::WaitingForSof;
+                            }
+                        }
+                        self.reset_frame = None;
+                        if T::REGS.usb_mis_st().read().udms_hs_mod() {
+                            Speed::High
+                        } else {
+                            Speed::Full
+                        }
+                    } else {
+                        Speed::Full
+                    };
+                    inner.events &= !RESET;
+                    // The endpoints' packet size follows the negotiated speed: full_speed_max_packet_size
+                    // at full speed, max_packet_size at high speed (embassy-usb-driver 0.3 contract).
+                    let full_speed = speed == Speed::Full;
+                    if inner.full_speed != full_speed {
+                        inner.full_speed = full_speed;
+                        for index in 1..ENDPOINTS {
+                            for incoming in [false, true] {
+                                if let Some(config) = inner.endpoints[slot(index, incoming)].config {
+                                    Registers(T::REGS)
+                                        .max_length(index)
+                                        .write_value(u32::from(inner.packet_size(&config.info)));
+                                }
+                            }
+                        }
+                    }
+                    return BusState::Event(Event::Reset(speed));
+                }
+                for (flag, event) in [(SUSPEND, Event::Suspend), (RESUME, Event::Resume)] {
                     if inner.events & flag != 0 {
                         inner.events &= !flag;
-                        return Poll::Ready(event);
+                        return BusState::Event(event);
                     }
                 }
-                Poll::Pending
-            })
+                BusState::Idle
+            });
+            match state {
+                BusState::Event(event) => Poll::Ready(event),
+                // A bus event goes first: it makes a SETUP received before it stale.
+                BusState::WaitingForSof => Poll::Pending,
+                BusState::Idle => self.control.poll_setup(context).map(Event::Setup),
+            }
         })
         .await
     }
 
-    fn endpoint_set_enabled(&mut self, address: EndpointAddress, enabled: bool) {
+    fn control_max_packet_size(&self) -> usize {
+        self.control.max_packet_size()
+    }
+
+    async fn control_data_out(&mut self, buffer: &mut [u8]) -> Result<usize, EndpointError> {
+        self.control.data_out_transfer(buffer).await
+    }
+
+    async fn control_data_in(&mut self, data: &[u8], needs_zlp: bool) -> Result<(), EndpointDisabledError> {
+        self.control.data_in_transfer(data, needs_zlp).await
+    }
+
+    async fn control_accept(&mut self) {
+        self.control.accept().await
+    }
+
+    async fn control_reject(&mut self) {
+        self.control.reject().await
+    }
+
+    async fn control_accept_set_address(&mut self, address: u8) {
+        self.control.accept_set_address(address).await
+    }
+
+    async fn endpoint_set_enabled(&mut self, address: EndpointAddress, enabled: bool) {
         change_endpoint::<T>(address, enabled, false);
     }
 
-    fn endpoint_set_stalled(&mut self, address: EndpointAddress, stalled: bool) {
+    fn endpoint_is_enabled(&mut self, address: EndpointAddress) -> bool {
+        is_endpoint_enabled::<T>(address)
+    }
+
+    async fn endpoint_set_stalled(&mut self, address: EndpointAddress, stalled: bool) {
         set_endpoint_stalled::<T>(address, stalled);
     }
 
@@ -594,6 +729,29 @@ fn set_endpoint_stalled<T: Instance>(address: EndpointAddress, stalled: bool) {
         });
     });
     T::state().endpoint_wakers[slot(index, incoming)].wake();
+}
+
+/// The max packet size an endpoint uses at the negotiated speed.
+pub(super) fn packet_size_of<T: Instance>(address: EndpointAddress) -> usize {
+    let index = address.index();
+    if index >= ENDPOINTS {
+        return 0;
+    }
+    T::state().inner.lock(|inner| {
+        let inner = inner.borrow();
+        inner.endpoints[slot(index, address.is_in())]
+            .config
+            .map(|config| usize::from(inner.packet_size(&config.info)))
+            .unwrap_or(0)
+    })
+}
+
+fn is_endpoint_enabled<T: Instance>(address: EndpointAddress) -> bool {
+    address.index() < ENDPOINTS
+        && T::state().inner.lock(|inner| {
+            let inner = inner.borrow();
+            inner.powered && inner.endpoints[slot(address.index(), address.is_in())].enabled
+        })
 }
 
 fn is_endpoint_stalled<T: Instance>(address: EndpointAddress) -> bool {
@@ -688,12 +846,15 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
                 return;
             }
             if flags & 0x80 != 0 {
-                for endpoint in &mut inner.endpoints {
+                // A received packet overflowed: it says nothing about IN endpoints, and bulk IN
+                // writes must not fail with BufferOverflow.
+                for index in 0..ENDPOINTS {
+                    let endpoint = &mut inner.endpoints[slot(index, false)];
                     if endpoint.enabled {
                         endpoint.overflow = true;
+                        wake |= 1 << slot(index, false);
                     }
                 }
-                wake = u16::MAX;
             }
             if flags & 0x10 != 0 {
                 // INT_ST identifies the transaction owning this DONE flag.
@@ -776,7 +937,14 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
                 if suspended != inner.suspended {
                     inner.suspended = suspended;
                     inner.events |= if suspended { SUSPEND } else { RESUME };
+                    if suspended {
+                        // The host abandoned a SETUP received before the suspend.
+                        inner.setup = None;
+                        inner.control_suspended = true;
+                    }
                     bus = true;
+                    // a suspend ends a control transfer in progress
+                    wake |= 3;
                 }
             }
             if clear != 0 {
