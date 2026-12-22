@@ -191,10 +191,16 @@ fn clk_div(ker_ck: Hertz, sdmmc_ck: u32) -> Result<(bool, u8, Hertz), Error> {
         return Ok((true, 0, ker_ck));
     }
 
-    // `ker_ck / sdmmc_ck` rounded up
+    // `ker_ck / sdmmc_ck` rounded up.
+    //
+    // CLKDIV is an 8-bit field and SDIO_CK = HCLK / (CLKDIV + 2), so the
+    // smallest real divisor is 2 (CLKDIV = 0) and the largest is 257
+    // (CLKDIV = 255). A divisor of 258 would need CLKDIV = 256, which does not
+    // fit in the field: it used to be cast to `u8`, wrapping to 0 and
+    // silently selecting /2 instead of /258.
     let clk_div = match (ker_ck.0 + sdmmc_ck - 1) / sdmmc_ck {
         0 | 1 => Ok(0),
-        x @ 2..=258 => Ok((x - 2) as u8),
+        x @ 2..=257 => Ok((x - 2) as u8),
         _ => Err(Error::BadClock),
     }?;
 
@@ -849,7 +855,7 @@ impl<'d, T: Instance, Dma: SdioDma<T> + 'd> Sdmmc<'d, T, Dma> {
 
         // While the SD/SDIO card or eMMC is in identification mode,
         // the SDMMC_CK frequency must be no more than 400 kHz.
-        let (_bypass, clkdiv, init_clock) = clk_div(ker_ck, SD_INIT_FREQ.0).unwrap();
+        let (_bypass, clkdiv, init_clock) = clk_div(ker_ck, SD_INIT_FREQ.0)?;
         self.clock = init_clock;
 
         // CPSMACT and DPSMACT must be 0 to set WIDBUS
