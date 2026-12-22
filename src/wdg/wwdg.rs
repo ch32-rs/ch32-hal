@@ -31,9 +31,10 @@ impl<'d, T: WwdgInstance> WindowWatchdog<'d, T> {
     /// window.
     ///
     /// A refresh during the closed window resets the chip; pass `0` to allow
-    /// a refresh at any time. Panics if `window_us >= timeout_us` or if the
-    /// timeout does not fit the 7-bit counter at any prescaler (the maximum
-    /// is PCLK1 / 4096 / 8 * 64 ticks).
+    /// a refresh at any time. Panics if `window_us >= timeout_us`, if the
+    /// window leaves no reachable counter value, or if the timeout does not
+    /// fit the 7-bit counter at any prescaler (the maximum is
+    /// PCLK1 / 4096 / 8 * 64 ticks).
     pub fn new(peri: Peri<'d, T>, timeout_us: u32, window_us: u32) -> Self {
         assert!(window_us < timeout_us, "WWDG window must be shorter than the timeout");
 
@@ -46,6 +47,18 @@ impl<'d, T: WwdgInstance> WindowWatchdog<'d, T> {
             u64::from(prescaler) * 4096 * 1_000_000,
         ) as u8;
         let window = counter - closed_ticks;
+
+        // A refresh is only accepted while `0x3F < counter < window`
+        // (RM §8.2.1, WWDG_CFGR.W[6:0]). A window of 0x40 or below has no
+        // such value: the watchdog would reset as soon as it is enabled and
+        // `pet()` could never succeed. The vendor SDK requires 0x40..=0x7F
+        // for W (CH32V407EVT WWDG example) and the hardware resets on
+        // 0x40 -> 0x3F.
+        assert!(
+            window > 0x40,
+            "WWDG window {window:#x} leaves no value below it and above 0x3F: \
+             shorten window_us or lengthen timeout_us"
+        );
 
         let regs = T::regs();
         regs.cfgr().write(|w| {
