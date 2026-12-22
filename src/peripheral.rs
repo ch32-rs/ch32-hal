@@ -14,6 +14,7 @@ pub(crate) trait SealedRccPeripheral {
 }
 
 pub(crate) trait SealedRemapPeripheral {
+    #[cfg_attr(afio_h4, allow(dead_code))]
     fn set_remap(remap: u8);
 }
 

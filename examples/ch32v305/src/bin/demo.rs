@@ -63,7 +63,7 @@ fn systick_cnt() -> u64 {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    let _ = println!("\n\n\n{}", info);
+    println!("\n\n\n{}", info);
 
     loop {}
 }
