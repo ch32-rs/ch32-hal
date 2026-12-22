@@ -931,6 +931,13 @@ impl<'a, W: Word> ReadableRingBuffer<'a, W> {
         self.clear();
     }
 
+    /// Read only whole groups of `words` (a peripheral's frame). See
+    /// [`ReadableDmaRingBuffer::set_alignment`].
+    #[allow(dead_code)]
+    pub(crate) fn set_alignment(&mut self, words: usize) {
+        self.ringbuf.set_alignment(words)
+    }
+
     /// Read elements from the ring buffer
     /// Return a tuple of the length read and the length remaining in the buffer
     /// If not all of the elements were read, then there will be some elements in the buffer remaining
@@ -1135,6 +1142,20 @@ impl<'a, W: Word> WritableRingBuffer<'a, W> {
         // the writer once more after the start.
         self.channel.clear_half();
         self.ringbuf.clear(&mut DmaCtrlImpl(self.channel.reborrow()));
+    }
+
+    /// Write only whole groups of `words` (a peripheral's frame). See
+    /// [`WritableDmaRingBuffer::set_alignment`].
+    #[allow(dead_code)]
+    pub(crate) fn set_alignment(&mut self, words: usize) {
+        self.ringbuf.set_alignment(words)
+    }
+
+    /// Set every word of a new or reset buffer to `value`, counted as one lap written. See
+    /// [`WritableDmaRingBuffer::fill`].
+    #[allow(dead_code)]
+    pub(crate) fn fill(&mut self, value: W) -> Result<(), OverrunError> {
+        self.ringbuf.fill(value)
     }
 
     /// Write elements directly to the raw buffer.
