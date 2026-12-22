@@ -60,14 +60,20 @@ impl<'d, MODE> Flash<'d, MODE> {
     /// NOTE: `from` and `to` are offsets from the flash start, NOT an absolute address.
     /// For example, to erase address `0x0801_0000` you have to use offset `0x1_0000`.
     pub fn blocking_erase(&mut self, from: u32, to: u32) -> Result<(), Error> {
-        unsafe { blocking_erase(FLASH_BASE as u32, from, to, erase_sector_unlocked) }
+        unsafe { blocking_erase(FLASH_BASE as u32, FLASH_SIZE as u32, from, to, erase_sector_unlocked) }
     }
 }
 
-pub(super) fn blocking_read(base: u32, size: u32, offset: u32, bytes: &mut [u8]) -> Result<(), Error> {
-    if offset + bytes.len() as u32 > size {
+/// `offset + len` can wrap, so compare without adding.
+fn check_range(size: u32, offset: u32, len: usize) -> Result<(), Error> {
+    if len > size as usize || offset > size - len as u32 {
         return Err(Error::Size);
     }
+    Ok(())
+}
+
+pub(super) fn blocking_read(base: u32, size: u32, offset: u32, bytes: &mut [u8]) -> Result<(), Error> {
+    check_range(size, offset, bytes.len())?;
 
     let start_address = base + offset;
 
@@ -86,9 +92,7 @@ pub(super) unsafe fn blocking_write(
     bytes: &[u8],
     write_chunk: unsafe fn(u32, &[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    if offset + bytes.len() as u32 > size {
-        return Err(Error::Size);
-    }
+    check_range(size, offset, bytes.len())?;
     if offset % WRITE_SIZE as u32 != 0 || bytes.len() % WRITE_SIZE != 0 {
         return Err(Error::Unaligned);
     }
@@ -126,10 +130,15 @@ pub(super) unsafe fn write_chunk_with_critical_section(address: u32, chunk: &[u8
 
 pub(super) unsafe fn blocking_erase(
     base: u32,
+    size: u32,
     from: u32,
     to: u32,
     erase_sector: unsafe fn(&FlashSector) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    if from > to || to > size {
+        return Err(Error::Size);
+    }
+
     let start_address = base + from;
     let end_address = base + to;
 
