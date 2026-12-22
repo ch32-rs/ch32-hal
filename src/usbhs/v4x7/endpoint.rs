@@ -50,7 +50,13 @@ impl<'d, T: Instance, const IN: bool> Endpoint<'d, T, IN> {
 
 impl<T: Instance, const IN: bool> embassy_usb_driver::Endpoint for Endpoint<'_, T, IN> {
     fn info(&self) -> EndpointInfo {
-        self.info
+        // Report the max packet size in use now: the endpoints follow the negotiated speed.
+        let mut info = self.info;
+        T::state().inner.lock(|inner| {
+            let inner = inner.borrow();
+            info.max_packet_size = inner.packet_size(&info);
+        });
+        info
     }
 
     async fn wait_enabled(&mut self) {
@@ -94,7 +100,7 @@ impl<T: Instance> embassy_usb_driver::EndpointOut for Endpoint<'_, T, false> {
             return read_packet::<T>(index, &mut [], TransferScope::Data).await;
         }
 
-        let max_packet_size = self.info.max_packet_size as usize;
+        let max_packet_size = super::packet_size_of::<T>(self.info.addr);
         let mut total = 0;
         for chunk in buffer.chunks_mut(max_packet_size) {
             let n = read_packet::<T>(index, chunk, TransferScope::Data).await?;
@@ -110,7 +116,7 @@ impl<T: Instance> embassy_usb_driver::EndpointOut for Endpoint<'_, T, false> {
 impl<T: Instance> embassy_usb_driver::EndpointIn for Endpoint<'_, T, true> {
     async fn write_transfer(&mut self, buffer: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
         let index = self.info.addr.index();
-        let max_packet_size = self.info.max_packet_size as usize;
+        let max_packet_size = super::packet_size_of::<T>(self.info.addr);
 
         if self.info.ep_type == EndpointType::Isochronous {
             // One packet per service interval, which `buffer` must fit in. `needs_zlp` doesn't apply.
@@ -202,6 +208,7 @@ pub(super) async fn write_packet<T: Instance>(
                 return Poll::Ready(Err(EndpointError::Disabled));
             }
             let aborted = scope.aborted(&inner);
+            let full_speed = inner.full_speed;
             let endpoint = &mut inner.endpoints[slot(index, true)];
             let expected = *generation.get_or_insert(endpoint.generation);
             if !endpoint.enabled || endpoint.stalled || expected != endpoint.generation {
@@ -219,7 +226,12 @@ pub(super) async fn write_packet<T: Instance>(
                     return Poll::Pending;
                 }
                 let config = endpoint.config.unwrap();
-                if buffer.len() > usize::from(config.info.max_packet_size) {
+                let packet_size = if full_speed {
+                    config.info.full_speed_max_packet_size
+                } else {
+                    config.info.max_packet_size
+                };
+                if buffer.len() > usize::from(packet_size) {
                     return Poll::Ready(Err(EndpointError::BufferOverflow));
                 }
                 unsafe { config.buffer.write(buffer) };
