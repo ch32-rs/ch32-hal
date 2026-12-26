@@ -16,6 +16,7 @@ Button PC3, active low. Pulled down or floating.
 | `spi-lcd-st7735` | SPI display |
 | `uart_echo` | USART4 echo |
 | `uart_pms7003_async` | USART4 receive with DMA |
+| `embassy_hid_key` | USB HID keyboard, one interrupt IN endpoint |
 | `pioc_rainbow` | WS2812 panel through the PIOC, `PC18` |
 
 `pioc_rainbow` needs the HAL's manual `pioc` feature, which the crate already
@@ -30,3 +31,10 @@ consequences the example handles:
 `release_swd_pins: true` in the `Config` frees the RVSWD pins for the PIOC.
 The debugger cannot attach afterwards, so reset the chip into its system
 bootloader to program it again.
+
+## USB HID
+
+Connect the board to your computer over USB.
+Connect a button between PA7 and GND.
+PA7 is available on both the WCH evaluation board and the WeAct CoreBoard.
+Each button press types an `a`.
