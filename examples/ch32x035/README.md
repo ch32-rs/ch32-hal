@@ -17,6 +17,7 @@ Button PC3, active low. Pulled down or floating.
 | `uart_echo` | USART4 echo |
 | `uart_pms7003_async` | USART4 receive with DMA |
 | `embassy_hid_key` | USB HID keyboard, one interrupt IN endpoint |
+| `embassy_hid_composite` | USB HID keyboard, mouse and consumer control on separate interfaces |
 | `pioc_rainbow` | WS2812 panel through the PIOC, `PC18` |
 
 `pioc_rainbow` needs the HAL's manual `pioc` feature, which the crate already
@@ -38,3 +39,4 @@ Connect the board to your computer over USB.
 Connect a button between PA7 and GND.
 PA7 is available on both the WCH evaluation board and the WeAct CoreBoard.
 Each button press types an `a`.
+The composite example also moves the mouse pointer to the right and toggles media playback.
