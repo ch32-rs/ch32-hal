@@ -83,6 +83,9 @@ jobs:
         run: cargo build --features ${{ matrix.chip }},embassy,rt,memory-x,defmt --no-default-features --target ${{ matrix.target }}
       - name: Build without Embassy
         run: cargo build --features ${{ matrix.chip }},rt,memory-x,defmt --no-default-features --target ${{ matrix.target }}
+      - name: Build polled USB without Embassy
+        if: matrix.chip == 'ch32x035f7p6'
+        run: cargo build --features ${{ matrix.chip }},usb-device,rt,memory-x --no-default-features --target ${{ matrix.target }}
 
   build-examples:
     name: Examples (${{ matrix.example }})

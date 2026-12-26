@@ -70,6 +70,8 @@ use crate::usb::{Dir, EndpointDataBuffer, In, Out};
 use crate::{interrupt, peripherals, Peri, PeripheralType, RccPeripheral};
 
 pub mod endpoint;
+#[cfg(all(usb_x0fs, feature = "usb-device"))]
+pub mod polling;
 mod regs;
 
 // TODO: We technically support 16, but we only allow 8 for now (0, 1-7).

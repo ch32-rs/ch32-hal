@@ -13,6 +13,7 @@ readme = "README.md"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+usb-device = { version = "0.3.2", optional = true }
 # Generated from ch32-rs/ch32-data 26fca366e6c42c136539f2312f2489b99758a351.
 ch32-metapac = { features = [
     "rt",
@@ -87,6 +88,8 @@ memory-split-usr = ["memory-x", "ch32-metapac/memory-split-usr"]
 exti = []
 ## Software (bit-banged) I2C master.
 soft-i2c = []
+## Polled usb-device support (currently CH32X035 only).
+usb-device = ["dep:usb-device"]
 
 
 # Features starting with `_` are for internal use only. They're not intended

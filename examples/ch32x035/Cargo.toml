@@ -11,6 +11,7 @@ ch32-hal = { path = "../../", features = [
     "rt",
     "time-driver-tim2",
     "soft-i2c",
+    "usb-device",
     # The PIOC host driver; manual, like every other chip.
     "pioc",
 ] }
@@ -26,6 +27,10 @@ embassy-time = "0.5.1"
 embassy-futures = "0.1.2"
 embassy-usb = { version = "0.7.0", default-features = false, features = ["device"] }
 embassy-usb-driver = "0.3.0"
+usb-device = "0.3.2"
+usbd-hid = "0.10.2"
+static_cell = "2.1"
+portable-atomic = { version = "1", features = ["critical-section"] }
 
 qingke-rt = "0.8"
 qingke = "0.8"
