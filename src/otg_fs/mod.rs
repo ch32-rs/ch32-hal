@@ -8,14 +8,16 @@
 //!
 //! ## Bidirectional endpoints and buffer sizing
 //!
-//! Non-control endpoint numbers `1..=7` (except `EP4` on CH32X035, which shares
-//! `EP0`'s DMA buffer in hardware) can be allocated in both `IN` and `OUT`
+//! Non-control endpoint numbers `1..=7` can be allocated in both `IN` and `OUT`
 //! directions simultaneously (for example `0x81` and `0x01`).
 //!
-//! Each endpoint number has a single `UEPn_DMA` base register. With
-//! `UEPn_BUF_MOD = 0`, hardware places `OUT` data at `[UEPn_DMA .. +64)` and,
-//! when both `UEPn_RX_EN` and `UEPn_TX_EN` are enabled, offsets `IN` data to
-//! `[UEPn_DMA + 64 .. +128)`. Because WCH USBFS has no per-endpoint max-RX
+//! On CH32X035, `EP4` shares `UEP0_DMA` with `EP0`. Its buffer starts 64 bytes
+//! after `EP0`, with `IN` at offset 128 from `UEP0_DMA` if both directions are
+//! enabled, or 64 for `IN` alone. Other endpoints have their own DMA base.
+//!
+//! With `UEPn_BUF_MOD = 0`, hardware places `OUT` data at the buffer start and,
+//! when both `UEPn_RX_EN` and `UEPn_TX_EN` are enabled, offsets `IN` data by
+//! 64 bytes. Because WCH USBFS has no per-endpoint max-RX
 //! length register (and writes two CRC16 bytes past received payloads up to 64
 //! bytes), `EP0` and any `OUT` endpoint always reserve 64 bytes in `ep_buffer`,
 //! and bidirectional endpoint pairs reserve 128 contiguous bytes regardless of
@@ -266,7 +268,7 @@ static BUS_RST_PENDING: AtomicBool = AtomicBool::new(false);
 static SUSPEND_PENDING: AtomicBool = AtomicBool::new(false);
 
 const ZERO_ADDR: AtomicUsize = AtomicUsize::new(0);
-/// Full RAM base address backing `UEPn_DMA` for each endpoint number (`0..MAX_NR_EP`).
+/// Full RAM address of each endpoint buffer (including the EP4 offset on X0).
 ///
 /// Stored separately from `UEPn_DMA` because `x0fs`/`v2fs`/`otg_v2` DMA
 /// registers only hold the low 15–16 SRAM offset bits rather than a full pointer.
@@ -616,35 +618,12 @@ where
 
         let (buf_base, buf_cap) = EndpointDataBuffer::slice_as_mut_ptr(ep_buffer);
 
-        // EP4 shares EP0's DMA buffer on X0, so it cannot be handed out.
-        #[cfg(usb_x0fs)]
-        let reserved = {
-            let mut bm = Bitmap::new();
-            bm.set(4, true);
-            bm
-        };
-        #[cfg(not(usb_x0fs))]
-        let reserved = Bitmap::new();
-
         Self {
             phantom: PhantomData,
             buf_base,
             buf_cap,
-            allocated_in: reserved,
-            allocated_out: reserved,
-        }
-    }
-
-    #[inline]
-    const fn is_reserved_ep(ep: usize) -> bool {
-        #[cfg(usb_x0fs)]
-        {
-            ep == 4
-        }
-        #[cfg(not(usb_x0fs))]
-        {
-            let _ = ep;
-            false
+            allocated_in: Bitmap::new(),
+            allocated_out: Bitmap::new(),
         }
     }
 
@@ -653,13 +632,14 @@ where
     /// - Bidirectional (`IN` + `OUT`): 128 contiguous bytes (`OUT` at `+0`, `IN` at `+64`).
     /// - Unidirectional `OUT`: 64 bytes (WCH USBFS has no hardware max-RX-length
     ///   register and appends 2 CRC16 bytes up to 64 bytes; RM §23.2.2.6 Note 1).
-    /// - Unidirectional `IN`: `min(SIZE, 64)` bytes (4-byte aligned since `SIZE` is a power of two >= 8).
+    /// - Unidirectional `IN`: 64 bytes for X0 EP4, otherwise `min(SIZE, 64)`.
     #[inline]
-    const fn ep_slot_bytes(has_in: bool, has_out: bool) -> usize {
+    const fn ep_slot_bytes(ep: usize, has_in: bool, has_out: bool) -> usize {
         let ep_max = EP_MAX_PACKET_SIZE as usize;
         match (has_in, has_out) {
             (true, true) => 2 * ep_max,
             (false, true) => ep_max,
+            (true, false) if cfg!(usb_x0fs) && ep == 4 => ep_max,
             (true, false) => {
                 if SIZE < ep_max {
                     SIZE
@@ -676,10 +656,7 @@ where
         let mut total = usize::from(EP_MAX_PACKET_SIZE); // 64 bytes reserved for EP0
 
         for ep in 1..MAX_NR_EP {
-            if Self::is_reserved_ep(ep) {
-                continue;
-            }
-            total += Self::ep_slot_bytes(allocated_in.get(ep), allocated_out.get(ep));
+            total += Self::ep_slot_bytes(ep, allocated_in.get(ep), allocated_out.get(ep));
         }
         total
     }
@@ -729,7 +706,7 @@ where
                 let ep_num = addr.index();
                 // Endpoint 0 belongs to the control pipe, which claims it in
                 // start(); class endpoint allocation must never hand it out.
-                if ep_num == 0 || ep_num >= MAX_NR_EP || Self::is_reserved_ep(ep_num) {
+                if ep_num == 0 || ep_num >= MAX_NR_EP {
                     return Err(EndpointAllocError);
                 }
 
@@ -839,13 +816,17 @@ impl<'d, T: Instance, const NR_EP: usize, const SIZE: usize> embassy_usb_driver:
         regs::set_ep_dma(regs, 0, ep0_addr as u32);
 
         let mut bidir_mask = 0u8;
-        for ep in 1..MAX_NR_EP {
-            if Self::is_reserved_ep(ep) {
-                continue;
-            }
+        // CH32X035RM §18.2.1.8: EP4 must immediately follow EP0, even if
+        // lower-numbered endpoints were allocated first.
+        #[cfg(usb_x0fs)]
+        let endpoints = [4, 1, 2, 3, 5, 6, 7];
+        #[cfg(not(usb_x0fs))]
+        let endpoints = 1..MAX_NR_EP;
+
+        for ep in endpoints {
             let has_in = self.allocated_in.get(ep);
             let has_out = self.allocated_out.get(ep);
-            let slot_bytes = Self::ep_slot_bytes(has_in, has_out);
+            let slot_bytes = Self::ep_slot_bytes(ep, has_in, has_out);
             if slot_bytes == 0 {
                 continue;
             }

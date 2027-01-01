@@ -587,8 +587,9 @@ mod imp {
     pub(crate) fn set_ep_dma(regs: Regs, ep: usize, addr: u32) {
         match ep {
             0..=3 => regs.uep0123_dma(ep).write(|v| v.set_buf_addr(addr as u16)),
-            // EP4 shares EP0's DMA buffer on X0.
-            4 => todo!("EP4 shares the EP0 DMA buffer"),
+            // Start and bus reset already program UEP0_DMA via EP0. Writing
+            // EP4's buffer address here would shift both endpoints by 64 bytes.
+            4 => {}
             5..=7 => regs.uep567_dma(ep - 5).write(|v| v.set_buf_addr(addr as u16)),
             _ => panic!("unsupported USBFS endpoint"),
         }
