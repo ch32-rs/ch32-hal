@@ -16,9 +16,9 @@ mod prescale;
 
 pub use mux::KernelMux;
 pub use pll::{AuxPlls, UsbhsPll, UsbssPll};
-use prescale::{ahb_from_sysclk, hclk_from_ahb};
 pub use prescale::{ahb_hz, hclk_hz, pclk_hz, pll_mul_x2};
 
+use super::handoff::{enable_hse, switch_to_hsi, wait_for};
 use crate::pac::rcc::vals::{Adcpre, Adcsrc, Fpre, Hpre, Mco, Pllmul, Pllsrc, Ppre, Sw as SysclkSw, SyspllSel};
 // The auxiliary-PLL types appear in `AuxPlls`' public fields, so they have to
 // be nameable by callers too.
@@ -85,6 +85,8 @@ pub struct Config {
     pub hse: Option<super::Hse>,
     pub bus: BusPrescalers,
     pub mux: KernelMux,
+    /// A 480 MHz recipe uses USBHS PLL for SYSCLK. Any explicit USBHS
+    /// request must match its 25 MHz reference and oscillator.
     pub aux_plls: AuxPlls,
     pub ls: super::LsConfig,
     pub mco: Option<McoConfig>,
@@ -162,12 +164,42 @@ impl Config {
 }
 
 pub unsafe fn init(config: Config) {
-    while !RCC.ctlr().read().hsirdy() {}
+    // Consume a matching USBHS request here so aux setup cannot retune live SYSCLK.
+    let mut aux = config.aux_plls;
+    let system_usbhs = match config.recipe {
+        Recipe::M480V5f240V3f120 { osc } | Recipe::M480V5f480V3f120 { osc } => {
+            let src = match osc {
+                Oscillator::Hse => Usbhspllsrc::HSE,
+                Oscillator::Hsi => Usbhspllsrc::HSI,
+            };
+            if let Some(request) = aux.usbhs.take() {
+                assert!(
+                    request.src == src && request.refsel == UsbhspllRefsel::F25MHZ,
+                    "RCC: USBHS PLL conflicts with the 480 MHz system clock"
+                );
+            }
+            Some(src)
+        }
+        _ => None,
+    };
+
+    // Keep the inherited HPRE and FPRE until the fast source is no
+    // longer driving either core. SYSPLL_SEL is writable only with the
+    // gate closed (CH32H417RM §§3.4.2–3.4.3).
+    switch_to_hsi();
+    RCC.pllcfgr().modify(|w| w.set_syspll_gate(false));
+    RCC.ctlr().modify(|w| w.set_pllon(false));
+    wait_for(|| !RCC.ctlr().read().pllrdy());
+
+    if system_usbhs.is_some() || aux.usbhs.is_some() {
+        RCC.ctlr().modify(|w| w.set_usbhs_pllon(false));
+        wait_for(|| !RCC.ctlr().read().usbhs_pllrdy());
+    }
 
     let _rtc = super::ls::init_ls(&config.ls);
     mux::apply_mux(&config.mux);
 
-    let (sysclk_hz, bus, _v3f_hz, use_pll_sw) = recipe_params(&config);
+    let bus = bus_prescalers(&config);
 
     RCC.cfgr0().modify(|w| {
         w.set_hpre(bus.hpre);
@@ -177,45 +209,25 @@ pub unsafe fn init(config: Config) {
         w.set_rgmiion(config.rgmii_on);
     });
 
-    if use_pll_sw {
-        match config.recipe {
-            Recipe::M400V5f400V3f100 { osc } => {
-                let src = match osc {
-                    Oscillator::Hse => Pllsrc::HSE,
-                    Oscillator::Hsi => Pllsrc::HSI,
-                };
-                init_400m(src, config.hse);
-            }
-            Recipe::M480V5f240V3f120 { osc } | Recipe::M480V5f480V3f120 { osc } => {
-                let src = match osc {
-                    Oscillator::Hse => Usbhspllsrc::HSE,
-                    Oscillator::Hsi => Usbhspllsrc::HSI,
-                };
-                init_480m(src, config.hse);
-            }
-            Recipe::Hsi => unreachable!(),
-        }
+    if let Some(src) = system_usbhs {
+        init_480m(src, config.hse);
+    } else if let Recipe::M400V5f400V3f100 { osc } = config.recipe {
+        let src = match osc {
+            Oscillator::Hse => Pllsrc::HSE,
+            Oscillator::Hsi => Pllsrc::HSI,
+        };
+        init_400m(src, config.hse);
     } else if let Some(hse) = config.hse {
-        enable_hse(hse);
+        enable_hse(hse.mode);
         RCC.cfgr0().modify(|w| w.set_sw(SysclkSw::HSE));
-        while RCC.cfgr0().read().sws() != SysclkSw::HSE {}
-    } else {
-        RCC.cfgr0().modify(|w| w.set_sw(SysclkSw::HSI));
-        while RCC.cfgr0().read().sws() != SysclkSw::HSI {}
+        wait_for(|| RCC.cfgr0().read().sws() == SysclkSw::HSE);
     }
 
     if let Some(mco) = config.mco {
         RCC.cfgr0().modify(|w| w.set_mco(mco.source));
     }
 
-    pll::apply_aux(&config.aux_plls);
-
-    if !use_pll_sw {
-        let ahb = ahb_from_sysclk(sysclk_hz, bus.hpre);
-        if hclk_from_ahb(ahb, bus.fpre).0 > 100_000_000 {
-            set_flash_access_clock();
-        }
-    }
+    pll::apply_aux(&aux);
 
     // HSE recipes use the default crystal when no override was supplied.
     // Measure with the same frequency that was used to configure the PLL.
@@ -258,57 +270,23 @@ pub(crate) unsafe fn refresh_clocks(hse: Option<Hertz>) {
     super::set_clocks(clocks);
 }
 
-fn recipe_params(config: &Config) -> (Hertz, BusPrescalers, Hertz, bool) {
-    match config.recipe {
-        Recipe::Hsi => (HSI_FREQUENCY, config.bus, HSI_FREQUENCY, false),
-        Recipe::M400V5f400V3f100 { .. } => (
-            Hertz(400_000_000),
-            BusPrescalers {
-                hpre: Hpre::DIV1,
-                ppre2: Ppre::DIV1,
-                fpre: Fpre::DIV4,
-                adcpre: config.bus.adcpre,
-            },
-            Hertz(100_000_000),
-            true,
-        ),
-        Recipe::M480V5f240V3f120 { .. } => bus_480(Bus480::V5f240, config),
-        Recipe::M480V5f480V3f120 { .. } => bus_480(Bus480::V5f480, config),
-    }
-}
-
-enum Bus480 {
-    V5f240,
-    V5f480,
-}
-
-fn bus_480(kind: Bus480, config: &Config) -> (Hertz, BusPrescalers, Hertz, bool) {
-    let (hpre, fpre, v3f) = match kind {
-        Bus480::V5f240 => (Hpre::DIV2, Fpre::DIV2, Hertz(120_000_000)),
-        Bus480::V5f480 => (Hpre::DIV1, Fpre::DIV4, Hertz(120_000_000)),
+fn bus_prescalers(config: &Config) -> BusPrescalers {
+    let (hpre, fpre) = match config.recipe {
+        Recipe::Hsi => return config.bus,
+        Recipe::M400V5f400V3f100 { .. } | Recipe::M480V5f480V3f120 { .. } => (Hpre::DIV1, Fpre::DIV4),
+        Recipe::M480V5f240V3f120 { .. } => (Hpre::DIV2, Fpre::DIV2),
     };
-    (
-        Hertz(480_000_000),
-        BusPrescalers {
-            hpre,
-            ppre2: Ppre::DIV1,
-            fpre,
-            adcpre: config.bus.adcpre,
-        },
-        v3f,
-        true,
-    )
-}
-
-unsafe fn enable_hse(hse: super::Hse) {
-    RCC.ctlr().modify(|w| w.set_hsebyp(hse.mode == super::HseMode::Bypass));
-    RCC.ctlr().modify(|w| w.set_hseon(true));
-    while !RCC.ctlr().read().hserdy() {}
+    BusPrescalers {
+        hpre,
+        fpre,
+        adcpre: config.bus.adcpre,
+        ..Default::default()
+    }
 }
 
 unsafe fn init_400m(pll_src: Pllsrc, hse: Option<super::Hse>) {
     if pll_src == Pllsrc::HSE {
-        enable_hse(hse.unwrap_or(default_hse()));
+        enable_hse(hse.unwrap_or(default_hse()).mode);
     }
 
     RCC.pllcfgr().modify(|w| {
@@ -317,10 +295,9 @@ unsafe fn init_400m(pll_src: Pllsrc, hse: Option<super::Hse>) {
         w.set_pllsrc(pll_src);
     });
     RCC.ctlr().modify(|w| w.set_pllon(true));
-    while !RCC.ctlr().read().pllrdy() {}
+    wait_for(|| RCC.ctlr().read().pllrdy());
 
     RCC.pllcfgr().modify(|w| {
-        w.set_syspll_gate(false);
         w.set_syspll_sel(SyspllSel::PLL_CLK);
     });
 
@@ -337,7 +314,7 @@ fn default_hse() -> super::Hse {
 
 unsafe fn init_480m(usbhs_src: Usbhspllsrc, hse: Option<super::Hse>) {
     if usbhs_src == Usbhspllsrc::HSE {
-        enable_hse(hse.unwrap_or(default_hse()));
+        enable_hse(hse.unwrap_or(default_hse()).mode);
     }
 
     RCC.pllcfgr2().modify(|w| {
@@ -345,10 +322,9 @@ unsafe fn init_480m(usbhs_src: Usbhspllsrc, hse: Option<super::Hse>) {
         w.set_usbhspllsrc(usbhs_src);
     });
     RCC.ctlr().modify(|w| w.set_usbhs_pllon(true));
-    while !RCC.ctlr().read().usbhs_pllrdy() {}
+    wait_for(|| RCC.ctlr().read().usbhs_pllrdy());
 
     RCC.pllcfgr().modify(|w| {
-        w.set_syspll_gate(false);
         w.set_syspll_sel(SyspllSel::USBHS_PLL);
     });
 
@@ -363,12 +339,13 @@ unsafe fn set_flash_access_clock() {
     // so it is the difference between ~2.5 MIPS and ~5 MIPS of code executed
     // from flash.
     FLASH.actlr().modify(|w| w.set_sck_cfg(1));
+    wait_for(|| FLASH.actlr().read().sck_cfg() == 1);
 }
 
 unsafe fn switch_sysclk_to_pll() {
     RCC.pllcfgr().modify(|w| w.set_syspll_gate(true));
     RCC.cfgr0().modify(|w| w.set_sw(SysclkSw::PLL));
-    while RCC.cfgr0().read().sws() != SysclkSw::PLL {}
+    wait_for(|| RCC.cfgr0().read().sws() == SysclkSw::PLL);
 }
 
 pub use pll::{enable_eth_pll, enable_serdes_pll, enable_usbhs_pll, enable_usbss_pll};
