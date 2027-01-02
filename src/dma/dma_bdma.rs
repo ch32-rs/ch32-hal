@@ -30,7 +30,7 @@ pub(crate) enum DmaInfo {
 }
 
 /// Error returned by [`Transfer::blocking_wait_checked`] when a DMA transfer error occurs.
-#[cfg(any(dma_v4x7, ch32h4))]
+#[cfg(ch32h4)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct TransferError;
@@ -331,6 +331,10 @@ impl AnyChannel {
                         if !state.soft_error.load(Ordering::Relaxed) {
                             return Irq::Error;
                         }
+                        // Latch the software error before clearing hardware TEIF so
+                        // `has_error()` (which checks hardware TEIF first, then
+                        // `state.error`) never observes a zero window under preemption.
+                        state.error.store(true, Ordering::Release);
                         // the hardware has cleared EN; the owner sees the error and restarts
                         #[cfg(not(ch32h4))]
                         r.ifcr().write(|w| w.set_teif(info.num, true));
@@ -338,7 +342,6 @@ impl AnyChannel {
                         // H417 can set TEIF, HTIF and TCIF together even with NDTR zero.
                         // Discard this channel's entire failed lap (RM §10.3).
                         r.intfcr().write(|w| w.set_cgif(info.num, true));
-                        state.error.store(true, Ordering::Release);
                         return Irq::Wake;
                     }
 
@@ -816,9 +819,9 @@ impl<'a> Transfer<'a> {
 
     /// Blocking wait until the transfer finishes.
     ///
-    /// For transfers started with [`Self::new_read_checked`] or
-    /// [`Self::new_write_checked`], prefer [`Self::blocking_wait_checked`]
-    /// (or `(&mut transfer).await` followed by [`Self::has_error`]) so bus
+    /// On `ch32h4`, for transfers started with `Transfer::new_read_checked` or
+    /// `Transfer::new_write_checked`, prefer `Transfer::blocking_wait_checked`
+    /// (or `(&mut transfer).await` followed by `Transfer::has_error`) so bus
     /// errors are not discarded.
     pub fn blocking_wait(mut self) {
         while self.is_running() {}
@@ -834,7 +837,7 @@ impl<'a> Transfer<'a> {
 
     /// Blocking wait until a checked transfer finishes, returning `Err(TransferError)`
     /// if a DMA bus error occurred.
-    #[cfg(any(dma_v4x7, ch32h4))]
+    #[cfg(ch32h4)]
     pub fn blocking_wait_checked(mut self) -> Result<(), TransferError> {
         while self.is_running() {}
 
