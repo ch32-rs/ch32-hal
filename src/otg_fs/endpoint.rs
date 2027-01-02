@@ -127,18 +127,14 @@ impl<'d, T: Instance, D: Dir, const SIZE: usize> Endpoint<'d, T, D, SIZE> {
         };
         poll_fn(|ctx| {
             waker.register(ctx.waker());
-            if self.enabled() {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
+            critical_section::with(|_| if self.enabled() { Poll::Ready(()) } else { Poll::Pending })
         })
         .await;
         trace!("endpoint {} enabled", ep);
     }
 
     fn enabled(&self) -> bool {
-        is_endpoint_enabled::<T>(self.info.addr)
+        is_endpoint_enabled::<T>(self.info.addr) && !bus_rst_pending()
     }
 }
 
