@@ -329,7 +329,9 @@ impl AnyChannel {
                         #[cfg(not(ch32h4))]
                         r.ifcr().write(|w| w.set_teif(info.num, true));
                         #[cfg(ch32h4)]
-                        r.intfcr().write(|w| w.set_cteif(info.num, true));
+                        // H417 can set TEIF, HTIF and TCIF together even with NDTR zero.
+                        // Discard this channel's entire failed lap (RM §10.3).
+                        r.intfcr().write(|w| w.set_cgif(info.num, true));
                         state.error.store(true, Ordering::Release);
                         return Irq::Wake;
                     }
@@ -418,10 +420,12 @@ impl AnyChannel {
                 let state: &ChannelState = &STATE[self.id as usize];
                 let ch = r.ch(info.num);
 
+                // A cancelled checked transfer can still have an unserviced TE.
+                // Acknowledge it before restoring the default panic policy.
+                self.clear_irqs();
                 state.complete_count.store(0, Ordering::Release);
                 state.soft_error.store(false, Ordering::Relaxed);
                 state.error.store(false, Ordering::Relaxed);
-                self.clear_irqs();
 
                 write_channel(ch, peri_addr, mem_addr, mem_len, incr_mem, data_size, dir, &options);
             }
@@ -455,12 +459,31 @@ impl AnyChannel {
                     w.set_teif(info.num, true);
                 });
                 #[cfg(ch32h4)]
-                r.intfcr().write(|w| {
-                    w.set_chtif(info.num, true);
-                    w.set_ctcif(info.num, true);
-                    w.set_cteif(info.num, true);
-                });
+                // Clearing individual causes can leave GIF set on H417.
+                r.intfcr().write(|w| w.set_cgif(info.num, true));
             }
+        }
+    }
+
+    #[cfg(ch32h4)]
+    fn has_error(&self) -> bool {
+        let info = self.info();
+        let DmaInfo::Dma(r) = info.dma;
+        // EN can be cleared before the IRQ runs. Check hardware first, then
+        // the latch, so an intervening interrupt cannot hide the error.
+        r.intfr().read().teif(info.num) || STATE[self.id as usize].error.load(Ordering::Acquire)
+    }
+
+    #[cfg(ch32h4)]
+    fn finish_checked(&self) {
+        let state = &STATE[self.id as usize];
+        if state.soft_error.load(Ordering::Relaxed) {
+            // EN is already clear. A pending IRQ must not see an old error
+            // after we switch the policy back for the next owner.
+            critical_section::with(|_| {
+                self.clear_irqs();
+                state.soft_error.store(false, Ordering::Relaxed);
+            });
         }
     }
 
@@ -597,8 +620,12 @@ pub struct Transfer<'a> {
 }
 
 impl<'a> Transfer<'a> {
-    /// Start a V4x7 read whose DMA errors are reported through `has_error`.
-    #[cfg(dma_v4x7)]
+    /// Start a read whose DMA errors are reported through [`Self::has_error`].
+    /// Await by mutable reference and inspect the result before dropping the transfer.
+    ///
+    /// # Safety
+    /// The same requirements as [`Self::new_read`] apply.
+    #[cfg(any(dma_v4x7, ch32h4))]
     pub unsafe fn new_read_checked<W: Word>(
         channel: Peri<'a, impl Channel>,
         request: Request,
@@ -608,15 +635,17 @@ impl<'a> Transfer<'a> {
     ) -> Self {
         critical_section::with(|_| {
             let transfer = Self::new_read(channel, request, peri_addr, buf, options);
-            STATE[transfer.channel.id as usize]
-                .report_error
-                .store(true, Ordering::Release);
+            transfer.report_errors();
             transfer
         })
     }
 
-    /// Start a V4x7 write whose DMA errors are reported through `has_error`.
-    #[cfg(dma_v4x7)]
+    /// Start a write whose DMA errors are reported through [`Self::has_error`].
+    /// Await by mutable reference and inspect the result before dropping the transfer.
+    ///
+    /// # Safety
+    /// The same requirements as [`Self::new_write`] apply.
+    #[cfg(any(dma_v4x7, ch32h4))]
     pub unsafe fn new_write_checked<W: Word>(
         channel: Peri<'a, impl Channel>,
         request: Request,
@@ -626,16 +655,23 @@ impl<'a> Transfer<'a> {
     ) -> Self {
         critical_section::with(|_| {
             let transfer = Self::new_write(channel, request, buf, peri_addr, options);
-            STATE[transfer.channel.id as usize]
-                .report_error
-                .store(true, Ordering::Release);
+            transfer.report_errors();
             transfer
         })
     }
 
+    #[cfg(any(dma_v4x7, ch32h4))]
+    fn report_errors(&self) {
+        let state = &STATE[self.channel.id as usize];
+        #[cfg(dma_v4x7)]
+        state.report_error.store(true, Ordering::Release);
+        #[cfg(ch32h4)]
+        state.soft_error.store(true, Ordering::Release);
+    }
+
     /// Inspect a checked transfer after polling or waiting for completion.
     /// A DMA error stops the channel and wakes its waiter; the future still returns `()`.
-    #[cfg(dma_v4x7)]
+    #[cfg(any(dma_v4x7, ch32h4))]
     pub fn has_error(&self) -> bool {
         self.channel.has_error()
     }
@@ -788,6 +824,9 @@ impl<'a> Drop for Transfer<'a> {
         self.request_stop();
         while self.is_running() {}
 
+        #[cfg(ch32h4)]
+        self.channel.finish_checked();
+
         // "Subsequent reads and writes cannot be moved ahead of preceding reads."
         fence(Ordering::SeqCst);
     }
@@ -821,6 +860,11 @@ impl<'a> Future for Transfer<'a> {
 struct DmaCtrlImpl<'a>(Peri<'a, AnyChannel>);
 
 impl<'a> DmaCtrl for DmaCtrlImpl<'a> {
+    #[cfg(ch32h4)]
+    fn has_error(&self) -> bool {
+        self.0.has_error()
+    }
+
     fn get_remaining_transfers(&self) -> usize {
         self.0.get_remaining_transfers() as _
     }
@@ -871,6 +915,34 @@ pub struct ReadableRingBuffer<'a, W: Word> {
 }
 
 impl<'a, W: Word> ReadableRingBuffer<'a, W> {
+    /// Create a ring that reports transfer errors instead of panicking.
+    /// On a bus error, reads return `OverrunError` and [`Self::has_error`] stays
+    /// true. Discard the partial frame, drop the ring and create a fresh one.
+    ///
+    /// # Safety
+    /// The same requirements as [`Self::new`] apply.
+    #[cfg(ch32h4)]
+    pub unsafe fn new_checked(
+        channel: Peri<'a, impl Channel>,
+        request: Request,
+        peri_addr: *mut W,
+        buffer: &'a mut [W],
+        options: TransferOptions,
+    ) -> Self {
+        let ring = Self::new(channel, request, peri_addr, buffer, options);
+        // Unlike a Transfer, the ring is still disabled until start().
+        STATE[ring.channel.id as usize]
+            .soft_error
+            .store(true, Ordering::Release);
+        ring
+    }
+
+    /// Distinguish a DMA transfer error from a reader falling behind.
+    #[cfg(ch32h4)]
+    pub fn has_error(&self) -> bool {
+        self.channel.has_error()
+    }
+
     /// Create a new ring buffer.
     pub unsafe fn new(
         channel: Peri<'a, impl Channel>,
@@ -1017,6 +1089,9 @@ impl<'a, W: Word> Drop for ReadableRingBuffer<'a, W> {
     fn drop(&mut self) {
         self.request_stop();
         while self.is_running() {}
+
+        #[cfg(ch32h4)]
+        self.channel.finish_checked();
 
         // "Subsequent reads and writes cannot be moved ahead of preceding reads."
         fence(Ordering::SeqCst);
