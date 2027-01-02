@@ -43,56 +43,36 @@ impl Default for Config {
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) unsafe fn init(config: Config) {
-    let sysclk = match config.sys {
-        Sysclk::HSI => {
-            // HSI default enabled
-            HSI_FREQUENCY.0
-        }
-        Sysclk::PLL => {
-            RCC.ctlr().modify(|w| w.set_pllon(true));
-            while !RCC.ctlr().read().pllrdy() {}
+    use super::handoff::{switch_to_hsi, wait_for};
 
-            RCC.cfgr0().modify(|w| w.set_sw(Sysclk::PLL));
-            while RCC.cfgr0().read().sws() != Sysclk::PLL {}
+    assert!(
+        matches!(config.sys, Sysclk::HSI | Sysclk::PLL),
+        "RCC: invalid CH641 clock source"
+    );
 
-            // MUL2 is the only option, always *2
-            HSI_FREQUENCY.0 * 2
-        }
-        _ => unreachable!(),
-    };
+    // CH641RM §14.3.1 specifies latency against SYSCLK, before HPRE.
+    super::handoff::prepare_flash(1);
+    switch_to_hsi();
+    RCC.ctlr().modify(|w| w.set_pllon(false));
+    wait_for(|| !RCC.ctlr().read().pllrdy());
 
-    if sysclk >= 24_000_000 {
-        FLASH.actlr().modify(|w| w.set_latency(0b01)); // 1 等待（24MHz<HCLK≤48MHz）
+    if config.sys == Sysclk::PLL {
+        RCC.ctlr().modify(|w| w.set_pllon(true));
+        wait_for(|| RCC.ctlr().read().pllrdy());
     }
 
     RCC.cfgr0().modify(|w| {
         w.set_hpre(config.ahb_pre);
         w.set_ppre2(config.apb2_pre); // FIXME: this is undocumented, only for ADC2?
     });
+    RCC.cfgr0().modify(|w| w.set_sw(config.sys));
+    wait_for(|| RCC.cfgr0().read().sws() == config.sys);
 
-    // TODO: handle APBPrescaler
-    let hclk = match config.ahb_pre {
-        AHBPrescaler::DIV1 => sysclk,
-        AHBPrescaler::DIV2 => sysclk / 2,
-        AHBPrescaler::DIV3 => sysclk / 3,
-        AHBPrescaler::DIV4 => sysclk / 4,
-        AHBPrescaler::DIV5 => sysclk / 5,
-        AHBPrescaler::DIV6 => sysclk / 6,
-        AHBPrescaler::DIV7 => sysclk / 7,
-        AHBPrescaler::DIV8 => sysclk / 8,
-        AHBPrescaler::DIV16 => sysclk / 16,
-        AHBPrescaler::DIV32 => sysclk / 32,
-        AHBPrescaler::DIV64 => sysclk / 64,
-        AHBPrescaler::DIV128 => sysclk / 128,
-        AHBPrescaler::DIV256 => sysclk / 256,
-        _ => panic!(),
-    };
-
-    let pclk2 = Hertz(hclk) / config.apb2_pre;
-
-    refresh_clocks(None);
+    let clocks = clocks_from_registers();
+    let latency = u8::from(clocks.sysclk.0 > 24_000_000);
+    FLASH.actlr().modify(|w| w.set_latency(latency));
+    super::set_clocks(clocks);
 }
 
 pub(crate) unsafe fn refresh_clocks(_hse: Option<Hertz>) {

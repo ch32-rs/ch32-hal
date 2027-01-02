@@ -20,7 +20,7 @@
 
 use crate::time::Hertz;
 
-#[cfg(any(ch32x0, ch643, ch32v0, ch32m0))]
+#[cfg(any(ch32x0, ch643, ch32v0, ch32m0, ch641))]
 mod handoff;
 mod shared;
 
