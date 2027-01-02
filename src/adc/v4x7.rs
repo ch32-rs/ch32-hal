@@ -82,6 +82,9 @@ pub enum Error {
     ClockTooFast,
     CalibrationTimeout,
     ConversionTimeout,
+    /// DMA reported a transfer error. Discard the entire scan buffer.
+    #[cfg(adc_h4)]
+    DmaTransfer,
     InvalidSequence,
     InvalidBufferLength,
     /// Conversion would exceed 2 MS/s, or temperature acquisition is below 17.1 us.
@@ -155,6 +158,25 @@ fn settle_count(hclk: u32, source: u32, divisor: u32) -> u32 {
     let two_adc_cycles = crate::internal::div::div_ceil(2 * u64::from(hclk) * u64::from(divisor), u64::from(source));
     let cycles = two_adc_cycles.max(u64::from(hclk.div_ceil(50_000))).max(1);
     (cycles * 4).min(u64::from(u32::MAX)) as u32
+}
+
+// The scan borrows the channel from this guard. On cancellation, stop the
+// ADC and drop the transfer before reusing the channel for a discard read.
+// A cancelled future may never get to observe a pending transfer error.
+#[cfg(adc_h4)]
+struct ScanGuard<'a, 'd, T: Instance, D: RxDma<T>> {
+    adc: &'a mut Adc<'d, T>,
+    dma: Peri<'a, D>,
+    complete: bool,
+}
+
+#[cfg(adc_h4)]
+impl<T: Instance, D: RxDma<T>> Drop for ScanGuard<'_, '_, T, D> {
+    fn drop(&mut self) {
+        if !self.complete {
+            let _ = self.adc.try_drain_dma(self.dma.reborrow());
+        }
+    }
 }
 
 impl<'d, T: Instance> Adc<'d, T> {
@@ -304,6 +326,12 @@ impl<'d, T: Instance> Adc<'d, T> {
     /// Acquire complete scan frames. The buffer length must be a multiple of the
     /// sequence length, at most 65535 halfwords. Samples are right-aligned 12-bit.
     /// Cancellation stops conversion and DMA before releasing the buffer.
+    /// On H4 a DMA bus error returns `Error::DmaTransfer`. Discard that
+    /// buffer and start a new scan. On error or cancellation, `ScanGuard`
+    /// performs a best-effort `try_drain_dma` and discards its return value,
+    /// so any later manual `try_drain_dma` call observes a fresh attempt rather
+    /// than the previous drop's outcome. Callers that need to observe drain
+    /// completion or a drain bus error should invoke `try_drain_dma` explicitly.
     pub async fn read_dma(
         &mut self,
         dma: Peri<'_, impl RxDma<T>>,
@@ -319,9 +347,19 @@ impl<'d, T: Instance> Adc<'d, T> {
         }
         self.prepare(sequence, buffer.len() > sequence.len(), false)?;
         let request = dma.request();
+        #[cfg(adc_h4)]
+        let mut guard = ScanGuard {
+            adc: self,
+            dma,
+            complete: false,
+        };
+        #[cfg(adc_h4)]
+        let (read, channel) = (Transfer::new_read_checked, guard.dma.reborrow());
+        #[cfg(not(adc_h4))]
+        let (read, channel) = (Transfer::new_read, dma);
         let mut transfer = unsafe {
-            Transfer::new_read(
-                dma,
+            read(
+                channel,
                 request,
                 T::regs().rdatar().as_ptr().cast::<u16>(),
                 buffer,
@@ -332,7 +370,76 @@ impl<'d, T: Instance> Adc<'d, T> {
         T::regs().ctlr2().modify(|reg| reg.set_dma(true));
         Self::start();
         (&mut transfer).await;
+        #[cfg(adc_h4)]
+        {
+            if transfer.has_error() {
+                return Err(Error::DmaTransfer);
+            }
+            guard.complete = true;
+        }
         Ok(())
+    }
+
+    /// Stop ADC requests and attempt to discard a pending sample after a DMA bus error
+    /// or cancellation. Drop a manually managed DMA ring before calling this method.
+    ///
+    /// CH32H417 exposes no hardware flag indicating whether an ADC DMA request is still
+    /// pending. This method uses `Priority::VeryHigh` for the discard read and polls up to
+    /// 256 iterations:
+    /// - `Ok(true)`: a residual halfword was drained into the local discard sink.
+    /// - `Ok(false)`: no transfer completed within the bounded poll window (either no
+    ///   request was pending, or arbitration was blocked by another `VeryHigh` lower-numbered
+    ///   DMA channel).
+    /// - `Err(Error::DmaTransfer)`: the discard transfer itself encountered a DMA bus error.
+    #[cfg(adc_h4)]
+    pub fn try_drain_dma(&mut self, dma: Peri<'_, impl RxDma<T>>) -> Result<bool, Error> {
+        Self::stop();
+        // On H417, clearing EOC and even reading RDATAR on the CPU
+        // can leave one DMA request queued. Use the same channel and mux
+        // to consume it without writing into the next caller's buffer.
+        let mut sink = [0xffffu16];
+        let request = dma.request();
+        let options = TransferOptions {
+            priority: crate::dma::Priority::VeryHigh,
+            complete_transfer_ir: false,
+            ..Default::default()
+        };
+        // SAFETY: only the regular data register is read and the DMA is
+        // stopped before the local discard buffer goes out of scope.
+        let mut transfer = unsafe {
+            Transfer::new_read_checked(
+                dma,
+                request,
+                T::regs().rdatar().as_ptr().cast::<u16>(),
+                &mut sink,
+                options,
+            )
+        };
+        // A request need not be pending. Never wait for a conversion.
+        for _ in 0..256 {
+            if transfer.get_remaining_transfers() == 0 || transfer.has_error() {
+                break;
+            }
+        }
+        // Stop the channel completely before reading status so a late fault
+        // cannot land between `has_error()` and `get_remaining_transfers()`.
+        transfer.request_stop();
+        while transfer.is_running() {}
+        let err = transfer.has_error();
+        let drained = transfer.get_remaining_transfers() == 0;
+        drop(transfer);
+        if err {
+            Err(Error::DmaTransfer)
+        } else {
+            Ok(drained)
+        }
+    }
+
+    /// Best-effort wrapper around [`Self::try_drain_dma`] for callers that do not
+    /// inspect the drain outcome.
+    #[cfg(adc_h4)]
+    pub fn drain_dma(&mut self, dma: Peri<'_, impl RxDma<T>>) {
+        let _ = self.try_drain_dma(dma);
     }
 }
 
