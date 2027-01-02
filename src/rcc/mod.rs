@@ -20,7 +20,7 @@
 
 use crate::time::Hertz;
 
-#[cfg(not(any(rcc_h4, rcc_v4x7)))]
+#[cfg(not(rcc_v4x7))]
 mod handoff;
 mod shared;
 
