@@ -77,7 +77,7 @@ pub unsafe fn init(freq_hz: u32) -> Result<(), Error> {
     regs.ctlr1().modify(|w| w.set_swrst(true));
     regs.ctlr1().modify(|w| w.set_swrst(false));
 
-    // I2C1's kernel clock is PCLK1 (HB1), which is HCLK divided by PPRE1.
+    // I2C1's kernel clock is PCLK1 (HB1), which runs at HCLK on CH32H4 (CFGR0[10:8] reserved).
     let pclk1 = pclk1_hz();
     let freq_range = pclk1 / 1_000_000;
     regs.ctlr2().modify(|w| w.set_freq(freq_range as u8));

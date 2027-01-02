@@ -272,7 +272,7 @@ pub mod families {
         //!   → SYSCLK
         //!   → HPRE → V5F / AHB 域
         //!   → FPRE → HCLK / V3F
-        //!   → PPRE1/2 → PCLK + 外设 kernel (CFGR2)
+        //!   → PPRE2 → PCLK2 + 外设 kernel (CFGR2); APB1 runs at HCLK (CFGR0[10:8] reserved)
         //! ```
         //!
         pub const PRESET_TO_C: &[(&str, &str)] = &[

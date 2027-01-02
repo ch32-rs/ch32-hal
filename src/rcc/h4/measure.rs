@@ -14,7 +14,8 @@ pub(crate) fn measure(hse: Option<Hertz>) -> super::super::Clocks {
     let cfgr = RCC.cfgr0().read();
     let ahb = ahb_from_sysclk(sysclk, cfgr.hpre());
     let hclk = hclk_from_ahb(ahb, cfgr.fpre());
-    let (pclk1, pclk1_tim) = pclk_from_hclk(hclk, cfgr.ppre1());
+    // CFGR0[10:8] is reserved on CH32H4 (no PPRE1 divider); APB1 runs at HCLK.
+    let (pclk1, pclk1_tim) = (hclk, hclk);
     let (pclk2, pclk2_tim) = pclk_from_hclk(hclk, cfgr.ppre2());
 
     super::super::Clocks {
