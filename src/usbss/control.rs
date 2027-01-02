@@ -4,8 +4,8 @@ use core::task::{Context, Poll};
 
 use embassy_usb_driver::{EndpointDisabledError, EndpointError};
 
-use super::device::{slot, state, Inner, Phase, EP0_SIZE};
-use super::Instance;
+use super::device::{slot, state, Inner, Phase};
+use super::{Instance, EP0_SIZE};
 
 /// EP0 in SETUP flow mode: the controller answers the host with NRDY until
 /// the next stage is armed, then sends ERDY.
@@ -23,11 +23,9 @@ impl<T: Instance> ControlPipe<'_, T> {
         }
     }
 
-    /// Runs one stage of the control transfer: `start` hands it to the
-    /// controller, then the interrupt handler completes the EP0 slot. An OUT
-    /// stage copies the received data to `out` and returns its length.
-    ///
-    /// Fails once a newer SETUP, a bus reset or a suspend ends the control transfer.
+    /// Runs one stage: `start` arms it and the interrupt handler completes the
+    /// EP0 slot. An OUT stage copies its data to `out` and returns the length.
+    /// Fails once a newer SETUP, a bus reset or a suspend ends the transfer.
     async fn stage(
         &mut self,
         incoming: bool,
