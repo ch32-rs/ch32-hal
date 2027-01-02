@@ -1,7 +1,7 @@
 //! Window watchdog (WWDG).
 //!
-//! A 7-bit down-counter clocked from PCLK1 / 4096 divided by 1, 2, 4 or 8
-//! (RM §8). The counter resets the chip when it falls from 0x40 to 0x3f, and
+//! A 7-bit down-counter clocked from PCLK1 / 4096 (or HCLK / 4096 on CH32H4)
+//! divided by 1, 2, 4 or 8 (RM §8). The counter resets the chip when it falls from 0x40 to 0x3f, and
 //! also when it is refreshed before it has dropped below the window value.
 //!
 //! The API follows embassy-stm32's `wdg` module: the constructor takes the
@@ -34,7 +34,7 @@ impl<'d, T: WwdgInstance> WindowWatchdog<'d, T> {
     /// a refresh at any time. Panics if `window_us >= timeout_us`, if the
     /// window leaves no reachable counter value, or if the timeout does not
     /// fit the 7-bit counter at any prescaler (the maximum is
-    /// PCLK1 / 4096 / 8 * 64 ticks).
+    /// PCLK1 / 4096 / 8 * 64 ticks, or HCLK / 4096 / 8 * 64 on CH32H4).
     pub fn new(peri: Peri<'d, T>, timeout_us: u32, window_us: u32) -> Self {
         assert!(window_us < timeout_us, "WWDG window must be shorter than the timeout");
 
