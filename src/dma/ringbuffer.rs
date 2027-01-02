@@ -9,6 +9,11 @@ use super::word::Word;
 pub struct OverrunError;
 
 pub trait DmaCtrl {
+    /// A failed transfer invalidates the data just like a missed lap.
+    fn has_error(&self) -> bool {
+        false
+    }
+
     /// Get the NDTR register value, i.e. the space left in the underlying
     /// buffer until the dma writer wraps.
     fn get_remaining_transfers(&self) -> usize;
@@ -305,6 +310,9 @@ impl<'a, W: Word> ReadableDmaRingBuffer<'a, W> {
     fn read_raw(&mut self, dma: &mut impl DmaCtrl, buf: &mut [W]) -> Result<(usize, usize), OverrunError> {
         fence(Ordering::Acquire);
 
+        if dma.has_error() {
+            return Err(OverrunError);
+        }
         let available = self.sync_len(dma)?;
         // Whole groups only: the reader stays at a group boundary.
         let readable = available.min(buf.len());
@@ -331,7 +339,8 @@ impl<'a, W: Word> ReadableDmaRingBuffer<'a, W> {
         }
         // More than a lap apart is an overrun before any multiplication (laps may have piled up
         // while the copy was preempted).
-        if self.write_index.complete_count > read_start.complete_count + 1
+        if dma.has_error()
+            || self.write_index.complete_count > read_start.complete_count + 1
             || self.write_index.diff(self.cap(), &read_start) > self.cap() as isize
         {
             return Err(OverrunError);
