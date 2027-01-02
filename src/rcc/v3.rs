@@ -3,6 +3,7 @@ use core::ops::{self, Div};
 #[cfg(d8c)]
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use super::handoff::{enable_hse, switch_to_hsi, wait_for};
 pub use crate::pac::rcc::vals::{
     Hpre as AHBPrescaler, PllMul, PllxMul, Ppre as APBPrescaler, Prediv as PllPreDiv, Sw as Sysclk, Usbpre,
 };
@@ -251,17 +252,6 @@ impl Default for Config {
     }
 }
 
-/// Polls a clock ready or switch flag, with the bound `rcc::v4x7` uses: a crystal that does not
-/// start, or an HSE mode that does not match the board, panics instead of hanging `init`.
-fn wait_for(mut ready: impl FnMut() -> bool) {
-    for _attempt in 0..1_000_000 {
-        if ready() {
-            return;
-        }
-    }
-    panic!("RCC: clock startup or switch timed out");
-}
-
 /// Runs the Flash at full speed, or at half speed as after a reset. FLASH_CTLR only takes a write
 /// while unlocked; it is locked again afterwards.
 unsafe fn set_flash_full_speed(full: bool) {
@@ -269,6 +259,7 @@ unsafe fn set_flash_full_speed(full: bool) {
         crate::flash::unlock();
         FLASH.ctlr().modify(|w| w.set_sckmode(full));
         crate::flash::lock();
+        wait_for(|| FLASH.ctlr().read().sckmode() == full);
     }
 }
 
@@ -390,63 +381,35 @@ pub(crate) unsafe fn init(config: Config) {
     // left the Flash at full speed.
     set_flash_full_speed(false);
 
-    // Configure HSI
-    // With `pllx`, a bootloader may have turned HSI off: the wait below would then time out.
-    #[cfg(d8c)]
-    if config.pllx.is_some() {
-        RCC.ctlr().modify(|w| w.set_hsion(true));
-    }
-    wait_for(|| RCC.ctlr().read().hsirdy());
+    // A previous program may have selected the main PLL even when this
+    // configuration leaves PLL2 and PLL3 alone.
+    switch_to_hsi();
+    RCC.ctlr().modify(|w| w.set_pllon(false));
+    wait_for(|| !RCC.ctlr().read().pllrdy());
 
     #[cfg(pwr_v3)]
     super::ls::init_ls(&config.ls);
     let hsi = Some(HSI_FREQUENCY);
 
-    // With `pllx`, run from HSI and stop the main PLL, PLL2 and PLL3 before changing any of them. A
-    // bootloader may have left SYSCLK on the main PLL, fed by the HSE or by PLL2, and a PLL's
-    // dividers and multiplier (PREDIV2 for both PLL2 and PLL3) may only change while it is off. SW
-    // is written even when SWS already reads HSI: a bootloader may have asked for the PLL while it
-    // was still locking, and that switch would complete in the middle of the changes below.
     #[cfg(d8c)]
     if config.pllx.is_some() {
-        RCC.cfgr0().modify(|w| w.set_sw(Sysclk::HSI));
-        wait_for(|| RCC.cfgr0().read().sws() == Sysclk::HSI);
         RCC.ctlr().modify(|w| {
-            w.set_pllon(false);
             w.set_pll2on(false);
             w.set_pll3on(false);
         });
         wait_for(|| {
             let ctlr = RCC.ctlr().read();
-            !ctlr.pllrdy() && !ctlr.pll2rdy() && !ctlr.pll3rdy()
+            !ctlr.pll2rdy() && !ctlr.pll3rdy()
         });
     }
 
-    // Configure HSE
     let hse = match config.hse {
         None => {
             RCC.ctlr().modify(|w| w.set_hseon(false));
             None
         }
-        // With `pllx`, SYSCLK runs from HSI and every PLL is off. HSEBYP may only change while the
-        // HSE is off: restart the HSE only to change its mode.
-        #[cfg(d8c)]
-        Some(hse) if config.pllx.is_some() => {
-            let bypass = hse.mode != super::HseMode::Oscillator;
-            let ctlr = RCC.ctlr().read();
-            if !ctlr.hseon() || ctlr.hsebyp() != bypass {
-                RCC.ctlr().modify(|w| w.set_hseon(false));
-                wait_for(|| !RCC.ctlr().read().hserdy());
-                RCC.ctlr().modify(|w| w.set_hsebyp(bypass));
-                RCC.ctlr().modify(|w| w.set_hseon(true));
-            }
-            wait_for(|| RCC.ctlr().read().hserdy());
-            Some(hse.freq)
-        }
         Some(hse) => {
-            RCC.ctlr().modify(|w| w.set_hsebyp(hse.mode != super::HseMode::Oscillator));
-            RCC.ctlr().modify(|w| w.set_hseon(true));
-            wait_for(|| RCC.ctlr().read().hserdy());
+            enable_hse(hse.mode);
             Some(hse.freq)
         }
     };
@@ -479,8 +442,6 @@ pub(crate) unsafe fn init(config: Config) {
 
     // Configure PLL
     let pll_clk = {
-        // Disable PLL
-        RCC.ctlr().modify(|w| w.set_pllon(false));
         if let Some(pll) = config.pll {
             // The PLL output, computed exactly and rounded down once, and whether it is exact
             let (vco_freq, vco_exact) = match config.pll_src {
@@ -619,17 +580,16 @@ pub(crate) unsafe fn init(config: Config) {
     let (pclk2, pclk2_tim) = calc_pclk(hclk, config.apb2_pre);
 
     RCC.cfgr0().modify(|w| {
-        w.set_sw(config.sys);
         w.set_hpre(config.ahb_pre);
         w.set_ppre1(config.apb1_pre);
         w.set_ppre2(config.apb2_pre);
     });
+    RCC.cfgr0().modify(|w| w.set_sw(config.sys));
     wait_for(|| RCC.cfgr0().read().sws() == config.sys);
 
     refresh_clocks(config.hse.map(|h| h.freq));
 
-    // The Flash clock is limited to 60 MHz (reference manual §32.4.4). SYSCLK is read back: a PLL
-    // left running may have kept another setting. It is rounded down: 60 MHz must also be exact.
+    // A fractional SYSCLK just above the 60 MHz Flash limit rounds down to 60 MHz (§32.4.4).
     let (sysclk, exact) = sysclk_rate(config.sys, config.hse.map(|h| h.freq)).exact_hertz();
     set_flash_full_speed(sysclk.0 < 60_000_000 || (sysclk.0 == 60_000_000 && exact));
 }
