@@ -29,6 +29,12 @@ pub(crate) enum DmaInfo {
     Dma2(pac::dma::Dma2),
 }
 
+/// Error returned by [`Transfer::blocking_wait_checked`] when a DMA transfer error occurs.
+#[cfg(any(dma_v4x7, ch32h4))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct TransferError;
+
 /// DMA transfer options.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -809,13 +815,43 @@ impl<'a> Transfer<'a> {
     }
 
     /// Blocking wait until the transfer finishes.
+    ///
+    /// For transfers started with [`Self::new_read_checked`] or
+    /// [`Self::new_write_checked`], prefer [`Self::blocking_wait_checked`]
+    /// (or `(&mut transfer).await` followed by [`Self::has_error`]) so bus
+    /// errors are not discarded.
     pub fn blocking_wait(mut self) {
         while self.is_running() {}
+
+        #[cfg(ch32h4)]
+        self.channel.finish_checked();
 
         // "Subsequent reads and writes cannot be moved ahead of preceding reads."
         fence(Ordering::SeqCst);
 
         core::mem::forget(self);
+    }
+
+    /// Blocking wait until a checked transfer finishes, returning `Err(TransferError)`
+    /// if a DMA bus error occurred.
+    #[cfg(any(dma_v4x7, ch32h4))]
+    pub fn blocking_wait_checked(mut self) -> Result<(), TransferError> {
+        while self.is_running() {}
+
+        let has_error = self.channel.has_error();
+        #[cfg(ch32h4)]
+        self.channel.finish_checked();
+
+        // "Subsequent reads and writes cannot be moved ahead of preceding reads."
+        fence(Ordering::SeqCst);
+
+        core::mem::forget(self);
+
+        if has_error {
+            Err(TransferError)
+        } else {
+            Ok(())
+        }
     }
 }
 
