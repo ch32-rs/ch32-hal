@@ -127,6 +127,7 @@ This section lists some key items that are not implemented yet. And should be no
 This is a list for awesome projects that are built using ch32-hal
 
 - [Hackoween 2024 badge](https://github.com/rappet/hackoween-badge)
+- [CH32X keyboard firmware](https://github.com/rgoulter/ch32x-keyboard-firmware)
 
 ## Minimum supported Rust version(MSRV)
 
