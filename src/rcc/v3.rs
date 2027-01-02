@@ -262,6 +262,16 @@ fn wait_for(mut ready: impl FnMut() -> bool) {
     panic!("RCC: clock startup or switch timed out");
 }
 
+/// Runs the Flash at full speed, or at half speed as after a reset. FLASH_CTLR only takes a write
+/// while unlocked; it is locked again afterwards.
+unsafe fn set_flash_full_speed(full: bool) {
+    if FLASH.ctlr().read().sckmode() != full {
+        crate::flash::unlock();
+        FLASH.ctlr().modify(|w| w.set_sckmode(full));
+        crate::flash::lock();
+    }
+}
+
 /// Rejects, before `init` writes any register, PLL2 and PLL3 settings that it cannot apply.
 #[cfg(d8c)]
 fn validate_pllx(hse: Option<Hertz>, pllx: Pllx) {
@@ -375,6 +385,10 @@ pub(crate) unsafe fn init(config: Config) {
     };
     #[cfg(emac_v1)]
     PHY_PLL3.store(phy_pll3 as u32, Ordering::Relaxed);
+
+    // Half speed while the clocks change: a program that started this one without a reset may have
+    // left the Flash at full speed.
+    set_flash_full_speed(false);
 
     // Configure HSI
     // With `pllx`, a bootloader may have turned HSI off: the wait below would then time out.
@@ -555,7 +569,7 @@ pub(crate) unsafe fn init(config: Config) {
             RCC.ctlr().modify(|w| w.set_pllon(true));
             wait_for(|| RCC.ctlr().read().pllrdy());
 
-            Some((vco_freq, vco_exact))
+            Some(vco_freq)
         } else {
             None
         }
@@ -594,23 +608,15 @@ pub(crate) unsafe fn init(config: Config) {
     };
 
     // Configure sysclk
-    let (sys, sys_exact) = match config.sys {
-        Sysclk::HSI => (hsi.unwrap(), true),
-        Sysclk::HSE => (hse.unwrap(), true),
+    let sys = match config.sys {
+        Sysclk::HSI => hsi.unwrap(),
+        Sysclk::HSE => hse.unwrap(),
         Sysclk::PLL => pll_clk.unwrap(),
         _ => unreachable!(),
     };
     let hclk = sys / config.ahb_pre;
     let (pclk1, pclk1_tim) = calc_pclk(hclk, config.apb1_pre);
     let (pclk2, pclk2_tim) = calc_pclk(hclk, config.apb2_pre);
-
-    // 当 AHB 时钟来源的预分频系数大于 1 时，必须开启预取缓冲器
-
-    FLASH.ctlr().modify(|w| {
-        // At most 72 MHz, exactly: a PLL may run a fraction of a hertz above `sys`
-        w.set_sckmode(sys.0 < 72_000_000 || (sys.0 == 72_000_000 && sys_exact));
-        w.set_enhancemode(true);
-    });
 
     RCC.cfgr0().modify(|w| {
         w.set_sw(config.sys);
@@ -621,6 +627,11 @@ pub(crate) unsafe fn init(config: Config) {
     wait_for(|| RCC.cfgr0().read().sws() == config.sys);
 
     refresh_clocks(config.hse.map(|h| h.freq));
+
+    // The Flash clock is limited to 60 MHz (reference manual §32.4.4). SYSCLK is read back: a PLL
+    // left running may have kept another setting. It is rounded down: 60 MHz must also be exact.
+    let (sysclk, exact) = sysclk_rate(config.sys, config.hse.map(|h| h.freq)).exact_hertz();
+    set_flash_full_speed(sysclk.0 < 60_000_000 || (sysclk.0 == 60_000_000 && exact));
 }
 
 /// HSE frequency last given to `init` or `refresh`, 0 when unknown. PLL3 runs only from the HSE:
@@ -681,7 +692,7 @@ fn pll3_vco_frequency() -> Option<Hertz> {
 
 fn clocks_from_registers(hse: Option<Hertz>) -> super::Clocks {
     let cfgr = RCC.cfgr0().read();
-    let sys = sysclk_hz(cfgr.sws(), hse);
+    let sys = sysclk_rate(cfgr.sws(), hse).hertz();
     let hclk = sys / cfgr.hpre();
     let (pclk1, pclk1_tim) = calc_pclk(hclk, cfgr.ppre1());
     let (pclk2, pclk2_tim) = calc_pclk(hclk, cfgr.ppre2());
@@ -695,11 +706,11 @@ fn clocks_from_registers(hse: Option<Hertz>) -> super::Clocks {
     }
 }
 
-fn sysclk_hz(sw: Sysclk, hse: Option<Hertz>) -> Hertz {
+fn sysclk_rate(sw: Sysclk, hse: Option<Hertz>) -> Rate {
     let cfgr = RCC.cfgr0().read();
     match sw {
-        Sysclk::HSI => HSI_FREQUENCY,
-        Sysclk::HSE => hse.expect("RCC: HSE frequency required"),
+        Sysclk::HSI => Rate::hz(HSI_FREQUENCY),
+        Sysclk::HSE => Rate::hz(hse.expect("RCC: HSE frequency required")),
         Sysclk::PLL => {
             let pll_src = if cfgr.pllsrc() {
                 // On chips with PLL2, PREDIV1SRC chooses the HSE or PLL2
@@ -758,19 +769,18 @@ fn sysclk_hz(sw: Sysclk, hse: Option<Hertz>) -> Hertz {
                 }
                 #[cfg(d8c)]
                 PllSource::PLL2 => {
-                    // Exact, rounded down once: HSE / PREDIV2 x PLL2MUL / PREDIV1 x PLLMUL
+                    // HSE / PREDIV2 x PLL2MUL / PREDIV1 x PLLMUL
                     let cfgr2 = RCC.cfgr2().read();
                     let hse = hse.expect("RCC: HSE frequency required");
                     return pllx_rate(hse, cfgr2.prediv2(), cfgr2.pll2mul())
                         .div(prediv_value(cfgr2.prediv1()))
-                        .mul_x2(pll_mul_x2(cfgr.pllmul()))
-                        .hertz();
+                        .mul_x2(pll_mul_x2(cfgr.pllmul()));
                 }
             };
-            // Exact, rounded down once: the PLL input x PLLMUL
-            input.mul_x2(pll_mul_x2(cfgr.pllmul())).hertz()
+            // The PLL input x PLLMUL
+            input.mul_x2(pll_mul_x2(cfgr.pllmul()))
         }
-        _ => HSI_FREQUENCY,
+        _ => Rate::hz(HSI_FREQUENCY),
     }
 }
 

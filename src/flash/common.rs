@@ -14,6 +14,20 @@ pub const FLASH_BASE: usize = 0x0800_0000;
 // use crate::pac::FLASH_BASE;
 
 /// Internal flash memory driver.
+#[cfg_attr(
+    flash_v3,
+    doc = "
+# Flash clock
+
+Reads, erases and writes need a Flash clock of at most 60 MHz. [`init`](crate::init) sets it to
+HCLK if SYSCLK is at most 60 MHz, and to half of HCLK otherwise.
+
+With HCLK above 120 MHz, half of it is still over the limit: 72 MHz at 144 MHz. This driver does
+not change the clocks: either accept that, or halve HCLK (`RCC_CFGR0.HPRE`, through the PAC)
+before each operation and restore it afterwards, as the reference manual asks (§32.1). Halving
+HCLK also slows down the timers and the other peripherals meanwhile.
+"
+)]
 pub struct Flash<'d, MODE = Async> {
     pub(crate) _inner: Peri<'d, FLASH>,
     pub(crate) _mode: PhantomData<MODE>,
