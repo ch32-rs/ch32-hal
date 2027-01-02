@@ -565,8 +565,11 @@ fn flash(opts: &Options, watch: bool) {
             }
         }
     }
+    let boot = jobs.iter().find(|job| job.core.name == BOOT_CORE).unwrap_or(&jobs[0]);
+    let boot_elf = example_elf(boot.core, &boot.example);
+    let has_rtt = watch && elf_has_rtt(&boot_elf);
     // PROBE_RS_PROBE selects a probe if more than one is connected.
-    if watch && jobs.len() == 1 {
+    if has_rtt && jobs.len() == 1 {
         let elf = example_elf(jobs[0].core, &jobs[0].example);
         run(
             "probe-rs",
@@ -622,22 +625,53 @@ fn flash(opts: &Options, watch: bool) {
         }
     }
     if watch {
-        let boot = jobs.iter().find(|job| job.core.name == BOOT_CORE).expect("boot image");
-        let elf = example_elf(boot.core, &boot.example);
-        println!("attaching to V3F RTT; V5F has a separate buffer");
-        run(
-            "probe-rs",
-            &[
-                "attach",
-                "--chip",
-                PROBE_RS_CHIP,
-                "--scan-region",
-                "ram",
-                elf.to_str().expect("utf-8 path"),
-            ],
-            &root(),
-        );
+        if has_rtt {
+            println!("attaching to V3F RTT; V5F has a separate buffer");
+            run(
+                "probe-rs",
+                &[
+                    "attach",
+                    "--chip",
+                    PROBE_RS_CHIP,
+                    "--scan-region",
+                    "ram",
+                    boot_elf.to_str().expect("utf-8 path"),
+                ],
+                &root(),
+            );
+        } else {
+            println!(
+                "note: `{}` has no RTT logger; skipping `probe-rs attach` \
+                 (use `cargo xtask report --example {}` if it publishes to the mailbox)",
+                boot.example, boot.example
+            );
+        }
     }
+}
+
+/// Returns `true` if `elf` defines `_SEGGER_RTT` (so `probe-rs` can attach to
+/// its defmt RTT stream). Falls back to `true` if `llvm-nm` is unavailable.
+fn elf_has_rtt(elf: &Path) -> bool {
+    let Ok(output) = Command::new(tool("llvm-nm")).arg(elf).output() else {
+        return true;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else {
+            return false;
+        };
+        let Some(second) = parts.next() else {
+            return false;
+        };
+        if let Some(third) = parts.next() {
+            second != "U" && third == "_SEGGER_RTT"
+        } else {
+            first != "U" && second == "_SEGGER_RTT"
+        }
+    })
 }
 
 /// Runs `wlink` with `args`, then reads the region back and compares it with the

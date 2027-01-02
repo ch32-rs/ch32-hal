@@ -8,7 +8,7 @@
 //! # Building and flashing
 //!
 //! ```text
-//! cargo xtask run --example dualcore
+//! cargo xtask run --example dualcore --dual-core
 //! ```
 //!
 //! `xtask` builds both cores, writes this image first with `--no-run`, then the
@@ -31,17 +31,13 @@
 use ch32_hal as hal;
 use ch32h417_ipc as ipc;
 use ch32h417_ipc::protocols::Dualcore;
-use core::panic::PanicInfo;
+use defmt_rtt as _;
+use panic_halt as _;
 
 ipc::mailbox!(Dualcore);
 use hal::delay::Delay;
 use hal::gpio::{Level, Output};
 use qingke::pfic;
-
-#[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    loop {}
-}
 
 /// Must match `v5f/memory.x` FLASH ORIGIN (1KB-aligned).
 const V5F_ENTRY: u32 = 0x0001_0000;
@@ -64,6 +60,7 @@ fn main() -> ! {
     // Wake V5F (CPU-originated WAKEIP + SENDEVENT; debug-bus writes to
     // PFIC_SCTLR do not generate the wake event).
     unsafe { pfic::wake_other_core(V5F_ENTRY) };
+    defmt::info!("V3F: woke hart 1 at {:#010x}", V5F_ENTRY);
 
     loop {
         led.toggle();
@@ -72,6 +69,7 @@ fn main() -> ! {
             .counter
             .store(counter, core::sync::atomic::Ordering::Relaxed);
         unsafe { core::ptr::write_volatile(0x200a0000 as *mut u32, counter) };
+        defmt::info!("V3F: counter={}", counter);
         counter = counter.wrapping_add(1);
         delay.delay_ms(500);
     }
