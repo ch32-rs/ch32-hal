@@ -98,9 +98,9 @@ async fn natural_wrap(counter_hz: u64) {
     .await;
     critical_section::with(|_| {
         let epoch = 513u64 << 32;
-        let before = (epoch | u64::from(pac::SYSTICK.cntl().read())) * TICK_HZ / counter_hz;
+        let before = (epoch | u64::from(ch32_hal::systick::counter())) * TICK_HZ / counter_hz;
         let now = Instant::now().as_ticks();
-        let after = (epoch | u64::from(pac::SYSTICK.cntl().read())) * TICK_HZ / counter_hz;
+        let after = (epoch | u64::from(ch32_hal::systick::counter())) * TICK_HZ / counter_hz;
         check(before <= now && now <= after, 18);
     });
     let elapsed = reference_us() - reference_start;
@@ -176,7 +176,7 @@ async fn main(_spawner: Spawner) {
                     "Timeout round={} masked_us={} cnt={} cmp={} pending={}",
                     round,
                     masked_us,
-                    pac::SYSTICK.cntl().read(),
+                    ch32_hal::systick::counter(),
                     pac::SYSTICK.cmpl().read(),
                     pac::SYSTICK.sr().read().cntif()
                 );
@@ -194,9 +194,9 @@ async fn main(_spawner: Spawner) {
         check((2_980..=200_000).contains(&elapsed), 14);
         critical_section::with(|_| {
             let epoch = (u64::from(round) + 1) << 32;
-            let before = (epoch | u64::from(pac::SYSTICK.cntl().read())) * TICK_HZ / counter_hz;
+            let before = (epoch | u64::from(ch32_hal::systick::counter())) * TICK_HZ / counter_hz;
             let now = Instant::now().as_ticks();
-            let after = (epoch | u64::from(pac::SYSTICK.cntl().read())) * TICK_HZ / counter_hz;
+            let after = (epoch | u64::from(ch32_hal::systick::counter())) * TICK_HZ / counter_hz;
             if !(before <= now && now <= after) {
                 defmt::error!("Epoch round={} expected={}..{} actual={}", round, before, after, now);
                 check(false, 15);

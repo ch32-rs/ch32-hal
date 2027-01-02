@@ -41,8 +41,8 @@ const CAL_BYTES: usize = 50;
 /// Busy-wait for `ticks` SysTick counts. The counter runs at HCLK/8 and does
 /// not wrap during a frame.
 fn spin_ticks(ticks: u32) {
-    let start = ch32_hal::pac::SYSTICK.cntl().read();
-    while ch32_hal::pac::SYSTICK.cntl().read().wrapping_sub(start) < ticks {}
+    let start = ch32_hal::systick::counter();
+    while ch32_hal::systick::counter().wrapping_sub(start) < ticks {}
 }
 
 /// One frame to put on the line.
@@ -157,10 +157,10 @@ async fn main(_spawner: Spawner) -> ! {
             config,
         )
         .unwrap();
-        let start = ch32_hal::pac::SYSTICK.cntl().read();
+        let start = ch32_hal::systick::counter();
         tx.write(&[0u8; CAL_BYTES]).await.unwrap();
         tx.flush().await.unwrap();
-        let ticks = ch32_hal::pac::SYSTICK.cntl().read().wrapping_sub(start);
+        let ticks = ch32_hal::systick::counter().wrapping_sub(start);
         let ticks_per_bit = ticks / (CAL_BYTES as u32 * 10);
         defmt::info!("uart_errors: UART bit measured as {} ticks", ticks_per_bit);
         ticks_per_bit

@@ -8,7 +8,7 @@ use hal::Peri;
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Timer};
 use hal::gpio::{AnyPin, Level, Output};
-use hal::{pac, println};
+use hal::println;
 
 #[embassy_executor::task(pool_size = 3)]
 async fn blink(pin: Peri<'static, AnyPin>, interval_ms: u64) {
@@ -36,28 +36,16 @@ async fn main(spawner: Spawner) -> ! {
 
     // GPIO
     spawner.spawn(blink(p.PA15.into(), 500).unwrap());
-    let mut last = systick_cnt();
+    let mut last = hal::systick::counter();
     loop {
         Timer::after_millis(1000).await;
-        let cnt = systick_cnt();
+        let cnt = hal::systick::counter();
         let elapsed = cnt.wrapping_sub(last);
         last = cnt;
         println!("tick");
         println!("systick: {}", elapsed);
 
         hello();
-    }
-}
-
-/// Reads SysTick's 64-bit counter as two 32-bit words. The low word wraps every 2^32 ticks: if it wraps between the
-/// two loads, the pair is off by 2^32. Reading the high word again catches that, and the read is retried.
-fn systick_cnt() -> u64 {
-    loop {
-        let high = pac::SYSTICK.cnth().read();
-        let low = pac::SYSTICK.cntl().read();
-        if pac::SYSTICK.cnth().read() == high {
-            return (u64::from(high) << 32) | u64::from(low);
-        }
     }
 }
 

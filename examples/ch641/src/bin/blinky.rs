@@ -22,7 +22,7 @@ fn main() -> ! {
 
         delay.delay_ms(500);
         hal::println!("toggle!");
-        let val = hal::pac::SYSTICK.cnt().read();
+        let val = hal::systick::counter();
         hal::println!("systick: {}", val);
     }
 }

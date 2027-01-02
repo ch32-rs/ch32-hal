@@ -50,12 +50,12 @@ fn check_clock(config: rcc::Config, sysclk: u32, hclk: u32) {
     pac::SYSTICK.cmpl().write_value(u32::MAX);
     pac::SYSTICK.sr().write(|register| register.set_cntif(false));
     pac::SYSTICK.ctlr().modify(|register| register.set_ste(true));
-    let before = pac::SYSTICK.cntl().read();
+    let before = ch32_hal::systick::counter();
     pac::TIM2.ctlr1().modify(|register| register.set_cen(true));
     while !pac::TIM2.intfr().read().uif() {
-        check(pac::SYSTICK.cntl().read().wrapping_sub(before) < hclk);
+        check(ch32_hal::systick::counter().wrapping_sub(before) < hclk);
     }
-    let cycles = pac::SYSTICK.cntl().read().wrapping_sub(before);
+    let cycles = ch32_hal::systick::counter().wrapping_sub(before);
     pac::TIM2.ctlr1().modify(|register| register.set_cen(false));
     pac::SYSTICK.ctlr().modify(|register| register.set_ste(false));
     let expected_cycles = (u64::from(hclk) * u64::from(divisor) * 10_000 / u64::from(timer_hz)) as u32;

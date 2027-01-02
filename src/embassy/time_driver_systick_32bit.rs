@@ -31,7 +31,7 @@ struct State {
 
 impl State {
     fn raw_count(&mut self) -> u64 {
-        let low = SYSTICK.cntl().read();
+        let low = crate::systick::counter();
         if low < self.last_low {
             self.epoch += 1 << 32;
         }

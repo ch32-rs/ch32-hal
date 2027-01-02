@@ -34,9 +34,9 @@ fn set_boundary(remaining: u32) {
 }
 
 fn check_time_scale(counter_hz: u64, epoch: u64) {
-    let before = ((epoch << 32) | u64::from(pac::SYSTICK.cntl().read())) * TICK_HZ / counter_hz;
+    let before = ((epoch << 32) | u64::from(ch32_hal::systick::counter())) * TICK_HZ / counter_hz;
     let now = Instant::now().as_ticks();
-    let after = ((epoch << 32) | u64::from(pac::SYSTICK.cntl().read())) * TICK_HZ / counter_hz;
+    let after = ((epoch << 32) | u64::from(ch32_hal::systick::counter())) * TICK_HZ / counter_hz;
     defmt::info!(
         "Time scale: expected={}..{} actual={} tick_hz={} counter_hz={}",
         before,
@@ -98,7 +98,7 @@ async fn main(spawner: Spawner) {
         check(now >= previous);
         check(now.duration_since(previous).as_micros() < 1_000);
         previous = now;
-        if pac::SYSTICK.cntl().read() < 20_000 {
+        if ch32_hal::systick::counter() < 20_000 {
             crossed = true;
             break;
         }
@@ -142,13 +142,13 @@ async fn main(spawner: Spawner) {
             if timer.as_mut().poll(context).is_ready() {
                 Poll::Ready(())
             } else {
-                let before = pac::SYSTICK.cntl().read();
+                let before = ch32_hal::systick::counter();
                 critical_section::with(|_| {
                     while !pac::SYSTICK.sr().read().cntif() {
                         unsafe { core::arch::asm!("wfi") };
                     }
                 });
-                slept += u64::from(pac::SYSTICK.cntl().read().wrapping_sub(before));
+                slept += u64::from(ch32_hal::systick::counter().wrapping_sub(before));
                 Poll::Pending
             }
         })

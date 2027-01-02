@@ -157,6 +157,7 @@ pub mod signature;
 pub mod spi;
 #[cfg(i2s)]
 pub mod i2s;
+pub mod systick;
 #[cfg(any(timer_x0, timer_v3, timer_h4, timer_v4x7))]
 pub mod timer;
 pub mod usart;

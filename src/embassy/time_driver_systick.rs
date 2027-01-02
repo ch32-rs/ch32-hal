@@ -80,14 +80,7 @@ impl SystickDriver {
 
     #[inline]
     fn raw_cnt(&self) -> u64 {
-        let r = crate::pac::SYSTICK;
-        loop {
-            let high = r.cnth().read();
-            let low = r.cntl().read();
-            if r.cnth().read() == high {
-                return (u64::from(high) << 32) | u64::from(low);
-            }
-        }
+        crate::systick::counter()
     }
 
     fn trigger_alarm(&self, cs: CriticalSection) {
