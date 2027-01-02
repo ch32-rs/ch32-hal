@@ -39,6 +39,10 @@ impl<'d, T: WwdgInstance> WindowWatchdog<'d, T> {
         assert!(window_us < timeout_us, "WWDG window must be shorter than the timeout");
 
         T::enable_and_reset();
+        // CH32H417RM §8.2 (pp. 122–124): WWDG is clocked from HCLK / 4096.
+        #[cfg(ch32h4)]
+        let pclk1 = crate::rcc::clocks().hclk.0;
+        #[cfg(not(ch32h4))]
         let pclk1 = crate::rcc::clocks().pclk1.0;
         let (prescaler, ticks) = prescaler_and_ticks(pclk1, timeout_us);
         let counter = RESET_OFFSET + ticks;

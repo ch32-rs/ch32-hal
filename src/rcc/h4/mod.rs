@@ -39,7 +39,6 @@ pub const HSE_FREQUENCY_25M: Hertz = Hertz(25_000_000);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct BusPrescalers {
     pub hpre: Hpre,
-    pub ppre1: Ppre,
     pub ppre2: Ppre,
     pub fpre: Fpre,
     pub adcpre: Adcpre,
@@ -49,7 +48,6 @@ impl Default for BusPrescalers {
     fn default() -> Self {
         Self {
             hpre: Hpre::DIV1,
-            ppre1: Ppre::DIV1,
             ppre2: Ppre::DIV1,
             fpre: Fpre::DIV1,
             adcpre: Adcpre::DIV2,
@@ -173,7 +171,6 @@ pub unsafe fn init(config: Config) {
 
     RCC.cfgr0().modify(|w| {
         w.set_hpre(bus.hpre);
-        w.set_ppre1(bus.ppre1);
         w.set_ppre2(bus.ppre2);
         w.set_fpre(bus.fpre);
         w.set_adcpre(bus.adcpre);
@@ -268,7 +265,6 @@ fn recipe_params(config: &Config) -> (Hertz, BusPrescalers, Hertz, bool) {
             Hertz(400_000_000),
             BusPrescalers {
                 hpre: Hpre::DIV1,
-                ppre1: Ppre::DIV1,
                 ppre2: Ppre::DIV1,
                 fpre: Fpre::DIV4,
                 adcpre: config.bus.adcpre,
@@ -295,7 +291,6 @@ fn bus_480(kind: Bus480, config: &Config) -> (Hertz, BusPrescalers, Hertz, bool)
         Hertz(480_000_000),
         BusPrescalers {
             hpre,
-            ppre1: Ppre::DIV1,
             ppre2: Ppre::DIV1,
             fpre,
             adcpre: config.bus.adcpre,
