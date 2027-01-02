@@ -62,7 +62,7 @@ For a full list of chip capabilities and peripherals, check the [ch32-data](http
 - `§` PIOC is behind the manual `pioc` Cargo feature and needs a firmware image;
   X0 and H4 are board-tested, CH643 follows X0.
 - `†` ETH: the CH32V208 10M MAC+PHY and the H4 internal 10/100 PHY are
-  validated; the V305/V307 Synopsys DWC MAC is in progress (PR #157), and the
+  validated; the V307 Synopsys DWC MAC is in progress (PR #157), and the
   H4 RGMII/Gigabit path is not board-tested.
 - `‡` H4 is the dual-core CH32H417 (QingKe V3F + V5F). USB FS is the OTG-v2
   device block (`usbfs_h4`, reusing the `otg_fs` driver); USB HS reuses the
